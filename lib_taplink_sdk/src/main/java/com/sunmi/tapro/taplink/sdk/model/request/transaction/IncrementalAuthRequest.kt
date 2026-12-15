@@ -22,7 +22,7 @@ import java.math.BigDecimal
  * @author Tapro Team
  * @since 2025-01-XX
  */
-data class IncrementalAuthRequest(
+class IncrementalAuthRequest(
     val originalTransactionId: String? = null,
     val originalTransactionRequestId: String? = null,
     val transactionRequestId: String,
@@ -34,6 +34,67 @@ data class IncrementalAuthRequest(
     val staffInfo: StaffInfo? = null,
     val printReceipt: PrintReceipt? = PrintReceipt.AUTO
 ) : BaseTransactionRequest() {
+
+    /** Copies business fields while retaining this request's local destination. */
+    fun copy(
+        originalTransactionId: String? = this.originalTransactionId,
+        originalTransactionRequestId: String? = this.originalTransactionRequestId,
+        transactionRequestId: String = this.transactionRequestId,
+        amount: AuthAmountInfo = this.amount,
+        description: String? = this.description,
+        attach: String? = this.attach,
+        notifyUrl: String? = this.notifyUrl,
+        requestTimeout: Long? = this.requestTimeout,
+        staffInfo: StaffInfo? = this.staffInfo,
+        printReceipt: PrintReceipt? = this.printReceipt
+    ): IncrementalAuthRequest = copyRouteTo(IncrementalAuthRequest(
+        originalTransactionId, originalTransactionRequestId, transactionRequestId, amount, description, attach, notifyUrl, requestTimeout, staffInfo, printReceipt
+    ))
+
+    // Preserve the published value and destructuring operations.
+    operator fun component1(): String? = originalTransactionId
+    operator fun component2(): String? = originalTransactionRequestId
+    operator fun component3(): String = transactionRequestId
+    operator fun component4(): AuthAmountInfo = amount
+    operator fun component5(): String? = description
+    operator fun component6(): String? = attach
+    operator fun component7(): String? = notifyUrl
+    operator fun component8(): Long? = requestTimeout
+    operator fun component9(): StaffInfo? = staffInfo
+    operator fun component10(): PrintReceipt? = printReceipt
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is IncrementalAuthRequest) return false
+        return originalTransactionId == other.originalTransactionId &&
+            originalTransactionRequestId == other.originalTransactionRequestId &&
+            transactionRequestId == other.transactionRequestId &&
+            amount == other.amount &&
+            description == other.description &&
+            attach == other.attach &&
+            notifyUrl == other.notifyUrl &&
+            requestTimeout == other.requestTimeout &&
+            staffInfo == other.staffInfo &&
+            printReceipt == other.printReceipt
+    }
+
+    override fun hashCode(): Int {
+        var result = (originalTransactionId?.hashCode() ?: 0)
+        result = 31 * result + (originalTransactionRequestId?.hashCode() ?: 0)
+        result = 31 * result + transactionRequestId.hashCode()
+        result = 31 * result + amount.hashCode()
+        result = 31 * result + (description?.hashCode() ?: 0)
+        result = 31 * result + (attach?.hashCode() ?: 0)
+        result = 31 * result + (notifyUrl?.hashCode() ?: 0)
+        result = 31 * result + (requestTimeout?.hashCode() ?: 0)
+        result = 31 * result + (staffInfo?.hashCode() ?: 0)
+        result = 31 * result + (printReceipt?.hashCode() ?: 0)
+        return result
+    }
+
+    override fun toString(): String =
+        "IncrementalAuthRequest(originalTransactionId=$originalTransactionId, originalTransactionRequestId=$originalTransactionRequestId, transactionRequestId=$transactionRequestId, amount=$amount, description=$description, attach=$attach, notifyUrl=$notifyUrl, requestTimeout=$requestTimeout, staffInfo=$staffInfo, printReceipt=$printReceipt)"
+
 
     init {
         require(originalTransactionId != null || originalTransactionRequestId != null) {
@@ -76,6 +137,10 @@ data class IncrementalAuthRequest(
      * IncrementalAuthRequest Builder
      */
     class Builder {
+        private var terminalSn: String? = null
+        /** Select a terminal; null uses the last successfully connected terminal. */
+        internal fun setTerminalSn(value: String?): Builder = apply { terminalSn = value }
+
         private var originalTransactionId: String? = null
         private var originalTransactionRequestId: String? = null
         private var transactionRequestId: String? = null
@@ -192,6 +257,7 @@ data class IncrementalAuthRequest(
                 throw TransactionRequestValidationException(validationResult.errors)
             }
 
+            request.bindTerminalSn(terminalSn)
             return request
         }
     }

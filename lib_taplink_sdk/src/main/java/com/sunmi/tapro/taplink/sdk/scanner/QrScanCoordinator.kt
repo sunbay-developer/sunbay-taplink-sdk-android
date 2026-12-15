@@ -135,7 +135,7 @@ object QrScanCoordinator {
                 onResult(service)
                 true
             } else {
-                LogUtil.w(TAG, "Invalid QR format: $qrData (parse result: $parseResult)")
+                LogUtil.w(TAG, "Invalid QR format: ${qrData.length} char(s) (parse result: $parseResult)")
                 false
             }
         }
@@ -174,7 +174,7 @@ object QrScanCoordinator {
             action(config, proxyListener)
             return true
         } else {
-            LogUtil.w(TAG, "Invalid QR format: $qrData (parse result: $parseResult)")
+            LogUtil.w(TAG, "Invalid QR format: ${qrData.length} char(s) (parse result: $parseResult)")
             return false
         }
     }

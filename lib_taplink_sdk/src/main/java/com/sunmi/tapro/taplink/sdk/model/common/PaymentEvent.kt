@@ -218,6 +218,26 @@ sealed class PaymentEvent(
 
 
     /**
+     * The Debit surcharge removal prompt has been answered. Close any prompt shown from
+     * [com.sunmi.tapro.taplink.sdk.callback.PaymentCallback.onSurchargeRemovalRequired].
+     * The final transaction result still arrives through `onSuccess`.
+     */
+    data class SurchargeRemovalResolved(
+        val outcome: com.sunmi.tapro.taplink.sdk.enums.SurchargeRemovalOutcome,
+        val resolvedBy: com.sunmi.tapro.taplink.sdk.enums.SurchargeRemovalSource,
+        override val transactionRequestId: String,
+        override val referenceOrderId: String,
+        override val eventCode: String = "SURCHARGE_REMOVAL_RESOLVED",
+        override val eventMsg: String = "Surcharge removal resolved: $outcome"
+    ) : PaymentEvent(
+        eventCode = eventCode,
+        eventMsg = eventMsg,
+        progress = 60,
+        transactionRequestId = transactionRequestId,
+        referenceOrderId = referenceOrderId
+    )
+
+    /**
      * Reconnecting event.
      */
     data class Reconnecting(

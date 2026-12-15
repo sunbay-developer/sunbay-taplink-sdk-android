@@ -69,6 +69,14 @@ class ConnectionConfig {
     var port: Int? = null
         private set
 
+    /** Require signed terminal identity, state and recovery on non-LAN transports. */
+    var sessionControlEnabled: Boolean = false
+        private set
+
+    fun setSessionControlEnabled(enabled: Boolean): ConnectionConfig = apply {
+        sessionControlEnabled = enabled
+    }
+
     // ========== Connection Timeout Configuration ==========
 
     /**
@@ -85,6 +93,13 @@ class ConnectionConfig {
      * When the connection is interrupted unexpectedly, the SDK will automatically attempt to
      * reconnect. For a direct LAN connection, disabling this also disables automatic mDNS
      * fallback after the direct handshake fails and disables background LAN monitoring.
+     *
+     * Confirmed physical USB detach (VSP, USB serial, AOA and Sub-Screen) immediately reports a
+     * final disconnect, without recovery or waiting for attach, regardless of this flag. A later
+     * explicit connect starts a new attempt. Ordinary communication faults, including USB with no
+     * confirmed detach, retain one silent recovery attempt (same protocol, same terminal),
+     * regardless of [autoReconnect]. This flag still governs first-connect discovery/retry behavior
+     * and background monitoring.
      */
     var autoReconnect: Boolean = false
         private set
@@ -310,6 +325,9 @@ class ConnectionConfig {
      * Creates an internal copy that keeps the complete connection/retry policy while replacing
      * only the LAN endpoint discovered through mDNS.
      */
+    internal fun snapshotForSession(): ConnectionConfig =
+        copyWithLanEndpoint(host.orEmpty(), port ?: 0).also { copy -> copy.host = host; copy.port = port }
+
     internal fun copyWithLanEndpoint(host: String, port: Int): ConnectionConfig =
         ConnectionConfig().also { copy ->
             copy.connectionMode = connectionMode
@@ -320,6 +338,7 @@ class ConnectionConfig {
             copy.host = host
             copy.port = port
             copy.connectionTimeout = connectionTimeout
+            copy.sessionControlEnabled = sessionControlEnabled
             copy.autoReconnect = autoReconnect
             copy.maxRetryCount = maxRetryCount
             copy.retryDelayMs = retryDelayMs
@@ -343,6 +362,9 @@ class ConnectionConfig {
                this.host == other.host &&
                this.port == other.port &&
                this.connectionTimeout == other.connectionTimeout &&
+               (this.sessionControlEnabled == other.sessionControlEnabled ||
+                   (!host.isNullOrBlank() && connectionMode != ConnectionMode.SUB_SCREEN &&
+                       (connectionMode == ConnectionMode.LAN || cableProtocol == null))) &&
                this.autoReconnect == other.autoReconnect &&
                this.maxRetryCount == other.maxRetryCount &&
                this.retryDelayMs == other.retryDelayMs

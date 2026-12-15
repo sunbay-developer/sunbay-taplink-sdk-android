@@ -329,7 +329,7 @@ class LocalCallbackManager<T>(
                 val elapsed = System.currentTimeMillis() - wrapper.timestamp
                 if (elapsed >= wrapper.timeoutMillis) {
                     val removedCallback = traceIdCallbackMap.remove(traceId)
-                    LogUtil.i(tag, "Callback timeout and removed by traceId: $traceId, elapsed=${elapsed}ms")
+                    LogUtil.i(tag, "[TAPLINK-TX] traceId=$traceId | callback timeout (E306) -> onError, elapsed=${elapsed}ms, timeoutMs=${wrapper.timeoutMillis}")
                     (removedCallback?.callback as InnerCallback).onError(InnerErrorCode.E306.code, "Callback timeout")
                 }
             }
@@ -358,4 +358,3 @@ class LocalCallbackManager<T>(
         val timeoutMillis: Long
     )
 }
-

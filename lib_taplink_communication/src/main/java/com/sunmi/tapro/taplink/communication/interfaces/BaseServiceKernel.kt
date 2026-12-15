@@ -64,12 +64,19 @@ abstract class BaseServiceKernel : IServiceKernel {
      * @param newStatus New status
      */
     protected fun updateStatus(newStatus: InnerConnectionStatus) {
+        prepareStatusChange(newStatus)?.invoke()
+    }
+
+    /** Commit state while retiring a transport, then deliver its captured listener outside the lock. */
+    protected fun prepareStatusChange(newStatus: InnerConnectionStatus): (() -> Unit)? {
         if (currentInnerConnectionStatus != newStatus) {
             val oldStatus = currentInnerConnectionStatus
             currentInnerConnectionStatus = newStatus
             logStatusChange(oldStatus, newStatus)
-            statusChangeListener?.invoke(newStatus)
+            val listener = statusChangeListener
+            return { listener?.invoke(newStatus); Unit }
         }
+        return null
     }
 
     /**

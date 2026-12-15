@@ -11,6 +11,17 @@ package com.sunmi.tapro.taplink.sdk.model.request
  */
 class QueryRequest {
 
+    @Transient private var routeTerminalSn: String? = null
+
+    /** Local destination captured by the SDK; excluded from the business/signature payload. */
+    internal val terminalSn: String? get() = routeTerminalSn
+
+    internal fun bindTerminalSn(value: String?) { routeTerminalSn = value }
+
+    /** Set a local destination without adding it to the query business payload. */
+    internal fun setTerminalSn(value: String?): QueryRequest = apply { bindTerminalSn(value) }
+
+
     /**
      * Transaction ID
      * Nexus (SUNBAY payment gateway) transaction ID
@@ -91,6 +102,9 @@ class QueryRequest {
         replaceWith = ReplaceWith("QueryRequest.byTransactionId(transactionId) or QueryRequest.byTransactionRequestId(transactionRequestId)")
     )
     class Builder {
+        private var terminalSn: String? = null
+        internal fun setTerminalSn(value: String?): Builder = apply { terminalSn = value }
+
         private var transactionId: String? = null
         private var transactionRequestId: String? = null
 
@@ -101,6 +115,7 @@ class QueryRequest {
             val request = QueryRequest()
             transactionId?.let { request.setTransactionId(it) }
             transactionRequestId?.let { request.setTransactionRequestId(it) }
+            request.setTerminalSn(terminalSn)
             return request
         }
     }

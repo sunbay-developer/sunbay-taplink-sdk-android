@@ -10,6 +10,17 @@ package com.sunmi.tapro.taplink.sdk.model.request.transaction
  */
 abstract class BaseTransactionRequest {
 
+    @Transient private var routeTerminalSn: String? = null
+
+    /** Local destination captured by the SDK; excluded from the business/signature payload. */
+    internal val terminalSn: String? get() = routeTerminalSn
+
+    internal fun bindTerminalSn(value: String?) { routeTerminalSn = value }
+
+    internal fun <T : BaseTransactionRequest> copyRouteTo(target: T): T = target.also {
+        it.bindTerminalSn(terminalSn)
+    }
+
     /**
      * Validate request parameters
      *

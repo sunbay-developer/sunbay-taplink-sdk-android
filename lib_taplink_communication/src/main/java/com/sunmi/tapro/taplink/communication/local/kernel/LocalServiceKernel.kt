@@ -30,11 +30,18 @@ import org.json.JSONObject
  * @author Tapro Team
  * @since 2025-01-01
  */
-class LocalServiceKernel constructor(
+class LocalServiceKernel private constructor(
     appId: String,
     appSecretKey: String,
-    private val taproAppWidthRatio: Float? = null
+    private val taproAppWidthRatio: Float?,
+    private val contextProvider: () -> Context?
 ) : AsyncServiceKernel(appId, appSecretKey) {
+
+    constructor(appId: String, appSecretKey: String, taproAppWidthRatio: Float? = null) :
+        this(appId, appSecretKey, taproAppWidthRatio, { TaplinkServiceKernel.getInstance()?.getContext() })
+
+    constructor(appId: String, appSecretKey: String, taproAppWidthRatio: Float?, context: Context) :
+        this(appId, appSecretKey, taproAppWidthRatio, { context.applicationContext })
 
     companion object {
         private const val TAG = "LocalServiceKernel"
@@ -72,6 +79,14 @@ class LocalServiceKernel constructor(
      */
     private var iTransaction: ITransaction? = null
 
+    /**
+     * SPEC-ESTABLISHED-RECOVERY-001 R8: the bound package name is the local-AIDL terminal anchor.
+     * Recovery only rebinds the SAME package/component; process death restores the response channel
+     * only (never "resumable execution").
+     */
+    @Volatile
+    private var boundPackageName: String? = null
+
     // ==================== AsyncServiceKernel Abstract Method Implementation ====================
 
     override fun getServiceType(): String = "Local Service"
@@ -92,7 +107,7 @@ class LocalServiceKernel constructor(
 
             LogUtil.d(TAG, "Connecting to package: $packageName, action: $action")
 
-            val context = TaplinkServiceKernel.getInstance()?.getContext()
+            val context = contextProvider()
             if (context == null) {
                 LogUtil.e(TAG, "Application context is null")
                 notifyConnectionError("Application context is null", InnerErrorCode.E201)
@@ -139,6 +154,8 @@ class LocalServiceKernel constructor(
 
             // Save current Intent
             currentIntent = intent
+            // R8: record the bound package as the recovery identity anchor.
+            boundPackageName = packageName
 
             // Create service connection
             serviceConnection = createServiceConnection(connectionCallback)
@@ -171,6 +188,9 @@ class LocalServiceKernel constructor(
         // Convert ByteArray to String (assume UTF-8 encoding)
         val requestData = String(data, Charsets.UTF_8)
 
+        // Capture the request receive route: disconnect/rebind must not redirect an old Binder reply.
+        val requestReceiver = dataReceiver
+
         // Create callback object
         // Note: Don't directly call the passed callback, instead pass response through dataReceiver
         // This allows unified callback invocation and removal management in TaplinkApiImpl
@@ -182,7 +202,7 @@ class LocalServiceKernel constructor(
 //                callback?.onResponse(response)
 //                // Pass response through dataReceiver (for TaplinkApiImpl use)
 //                // This allows unified callback invocation and removal management through processReceivedResponse
-                dataReceiver?.invoke(response.toByteArray(Charsets.UTF_8))
+                requestReceiver?.invoke(response.toByteArray(Charsets.UTF_8))
             }
 
             override fun onError(code: String?, msg: String?) {
@@ -199,7 +219,7 @@ class LocalServiceKernel constructor(
 //                callback?.onError(errorCode, errorResponse)
 
                 // Error information also passed through dataReceiver
-                dataReceiver?.invoke(errorResponse.toByteArray(Charsets.UTF_8))
+                requestReceiver?.invoke(errorResponse.toByteArray(Charsets.UTF_8))
             }
         }
 
@@ -208,7 +228,7 @@ class LocalServiceKernel constructor(
     }
 
     override fun performDisconnect() {
-        val context = TaplinkServiceKernel.getInstance()?.getContext()
+        val context = contextProvider()
         // Unbind service
         if (isServiceBound && serviceConnection != null && context != null) {
             try {
@@ -312,10 +332,53 @@ class LocalServiceKernel constructor(
 
     private fun safeUnbind() {
         try {
-            TaplinkServiceKernel.getInstance()?.getContext()?.unbindService(serviceConnection!!)
+            contextProvider()?.unbindService(serviceConnection!!)
         } catch (_: IllegalArgumentException) {
             // already unbound / not registered
         } catch (_: Exception) {
+        }
+    }
+
+    // SPEC-ESTABLISHED-RECOVERY-001 R8/R14 — Local AIDL recovery identity + non-interactive prerequisite.
+
+    /** The bound package name is the local-AIDL terminal anchor; null => fail closed (R8). */
+    override fun captureTerminalIdentity():
+        com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity? {
+        val pkg = boundPackageName
+        return if (pkg.isNullOrBlank()) null
+        else com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity(pkg)
+    }
+
+    /** Recovery only rebinds the SAME package/component; a different/absent target fails closed (R8). */
+    override suspend fun validateRecoveredIdentity(
+        expected: com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity
+    ): Boolean {
+        if (!expected.isReliable) return false
+        val current = boundPackageName
+        return !current.isNullOrBlank() && current == expected.anchor
+    }
+
+    /**
+     * Non-interactive prerequisite (R14): local AIDL needs no USB permission. Recovery is possible
+     * only if a bound package/target is still available; otherwise the prerequisite is Denied.
+     */
+    override fun evaluateRecoveryPrerequisite():
+        com.sunmi.tapro.taplink.communication.interfaces.recovery.RecoveryPrereqResult {
+        val pkg = boundPackageName
+            ?: return com.sunmi.tapro.taplink.communication.interfaces.recovery.RecoveryPrereqResult.Denied(
+                "No bound AIDL target for recovery"
+            )
+        val context = contextProvider()
+            ?: return com.sunmi.tapro.taplink.communication.interfaces.recovery.RecoveryPrereqResult.Denied(
+                "No application context for recovery"
+            )
+        return try {
+            context.packageManager.getPackageInfo(pkg, 0)
+            com.sunmi.tapro.taplink.communication.interfaces.recovery.RecoveryPrereqResult.Available
+        } catch (e: Exception) {
+            com.sunmi.tapro.taplink.communication.interfaces.recovery.RecoveryPrereqResult.Denied(
+                "AIDL target not available: ${e.message}"
+            )
         }
     }
 }

@@ -16,7 +16,7 @@ import java.math.BigDecimal
  * @author Tapro Team
  * @since 2025-01-XX
  */
-data class TipAdjustRequest(
+class TipAdjustRequest(
     val transactionRequestId: String,
     val originalTransactionId: String? = null,
     val originalTransactionRequestId: String? = null,
@@ -24,6 +24,51 @@ data class TipAdjustRequest(
     val attach: String? = null,
     val requestTimeout: Long? = null
 ) : BaseTransactionRequest() {
+
+    /** Copies business fields while retaining this request's local destination. */
+    fun copy(
+        transactionRequestId: String = this.transactionRequestId,
+        originalTransactionId: String? = this.originalTransactionId,
+        originalTransactionRequestId: String? = this.originalTransactionRequestId,
+        tipAmount: BigDecimal = this.tipAmount,
+        attach: String? = this.attach,
+        requestTimeout: Long? = this.requestTimeout
+    ): TipAdjustRequest = copyRouteTo(TipAdjustRequest(
+        transactionRequestId, originalTransactionId, originalTransactionRequestId, tipAmount, attach, requestTimeout
+    ))
+
+    // Preserve the published value and destructuring operations.
+    operator fun component1(): String = transactionRequestId
+    operator fun component2(): String? = originalTransactionId
+    operator fun component3(): String? = originalTransactionRequestId
+    operator fun component4(): BigDecimal = tipAmount
+    operator fun component5(): String? = attach
+    operator fun component6(): Long? = requestTimeout
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is TipAdjustRequest) return false
+        return transactionRequestId == other.transactionRequestId &&
+            originalTransactionId == other.originalTransactionId &&
+            originalTransactionRequestId == other.originalTransactionRequestId &&
+            tipAmount == other.tipAmount &&
+            attach == other.attach &&
+            requestTimeout == other.requestTimeout
+    }
+
+    override fun hashCode(): Int {
+        var result = transactionRequestId.hashCode()
+        result = 31 * result + (originalTransactionId?.hashCode() ?: 0)
+        result = 31 * result + (originalTransactionRequestId?.hashCode() ?: 0)
+        result = 31 * result + tipAmount.hashCode()
+        result = 31 * result + (attach?.hashCode() ?: 0)
+        result = 31 * result + (requestTimeout?.hashCode() ?: 0)
+        return result
+    }
+
+    override fun toString(): String =
+        "TipAdjustRequest(transactionRequestId=$transactionRequestId, originalTransactionId=$originalTransactionId, originalTransactionRequestId=$originalTransactionRequestId, tipAmount=$tipAmount, attach=$attach, requestTimeout=$requestTimeout)"
+
 
     init {
         require(originalTransactionId != null || originalTransactionRequestId != null) {
@@ -64,6 +109,10 @@ data class TipAdjustRequest(
      * TipAdjustRequest Builder
      */
     class Builder {
+        private var terminalSn: String? = null
+        /** Select a terminal; null uses the last successfully connected terminal. */
+        internal fun setTerminalSn(value: String?): Builder = apply { terminalSn = value }
+
         private var transactionRequestId: String? = null
         private var originalTransactionId: String? = null
         private var originalTransactionRequestId: String? = null
@@ -139,6 +188,7 @@ data class TipAdjustRequest(
                 throw TransactionRequestValidationException(validationResult.errors)
             }
 
+            request.bindTerminalSn(terminalSn)
             return request
         }
     }

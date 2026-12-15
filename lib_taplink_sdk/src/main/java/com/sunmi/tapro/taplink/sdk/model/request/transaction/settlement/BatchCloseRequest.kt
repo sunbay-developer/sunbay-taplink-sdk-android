@@ -21,12 +21,49 @@ import com.sunmi.tapro.taplink.sdk.model.request.transaction.ValidationResult
  * @author Tapro Team
  * @since 2025-01-XX
  */
-data class BatchCloseRequest(
+class BatchCloseRequest(
     val transactionRequestId: String,
     val description: String? = null,
     val requestTimeout: Long? = null,
     val printReceipt: PrintReceipt?
 ) : BaseTransactionRequest() {
+
+    /** Copies business fields while retaining this request's local destination. */
+    fun copy(
+        transactionRequestId: String = this.transactionRequestId,
+        description: String? = this.description,
+        requestTimeout: Long? = this.requestTimeout,
+        printReceipt: PrintReceipt? = this.printReceipt
+    ): BatchCloseRequest = copyRouteTo(BatchCloseRequest(
+        transactionRequestId, description, requestTimeout, printReceipt
+    ))
+
+    // Preserve the published value and destructuring operations.
+    operator fun component1(): String = transactionRequestId
+    operator fun component2(): String? = description
+    operator fun component3(): Long? = requestTimeout
+    operator fun component4(): PrintReceipt? = printReceipt
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is BatchCloseRequest) return false
+        return transactionRequestId == other.transactionRequestId &&
+            description == other.description &&
+            requestTimeout == other.requestTimeout &&
+            printReceipt == other.printReceipt
+    }
+
+    override fun hashCode(): Int {
+        var result = transactionRequestId.hashCode()
+        result = 31 * result + (description?.hashCode() ?: 0)
+        result = 31 * result + (requestTimeout?.hashCode() ?: 0)
+        result = 31 * result + (printReceipt?.hashCode() ?: 0)
+        return result
+    }
+
+    override fun toString(): String =
+        "BatchCloseRequest(transactionRequestId=$transactionRequestId, description=$description, requestTimeout=$requestTimeout, printReceipt=$printReceipt)"
+
 
     /**
      * Preserves binary compatibility with SDK versions where BatchCloseRequest had three fields.
@@ -45,12 +82,12 @@ data class BatchCloseRequest(
         description: String? = this.description,
         requestTimeout: Long? = this.requestTimeout
     ): BatchCloseRequest {
-        return BatchCloseRequest(
+        return copyRouteTo(BatchCloseRequest(
             transactionRequestId,
             description,
             requestTimeout,
             printReceipt
-        )
+        ))
     }
 
     /**
@@ -94,6 +131,10 @@ data class BatchCloseRequest(
      * BatchCloseRequest builder
      */
     class Builder {
+        private var terminalSn: String? = null
+        /** Select a terminal; null uses the last successfully connected terminal. */
+        internal fun setTerminalSn(value: String?): Builder = apply { terminalSn = value }
+
         private var transactionRequestId: String? = null
         private var description: String? = null
         private var requestTimeout: Long? = null
@@ -149,6 +190,7 @@ data class BatchCloseRequest(
                 throw TransactionRequestValidationException(validationResult.errors)
             }
 
+            request.bindTerminalSn(terminalSn)
             return request
         }
     }

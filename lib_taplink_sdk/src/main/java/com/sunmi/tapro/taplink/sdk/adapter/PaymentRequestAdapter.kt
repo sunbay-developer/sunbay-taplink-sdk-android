@@ -36,7 +36,11 @@ object PaymentRequestAdapter {
             tipConfig = request.tipConfig,
             printReceipt = request.printReceipt,
             signatureConfig = request.signatureConfig,
-        )
+            safMode = request.safMode,
+        ).also {
+            it.bindTerminalSn(request.terminalSn)
+            it.setSurchargeConfig(request.surchargeConfig)
+        }
     }
 
     /**
@@ -62,7 +66,7 @@ object PaymentRequestAdapter {
             requestTimeout = request.requestTimeout,
             printReceipt = request.printReceipt,
             signatureConfig = request.signatureConfig,
-        )
+        ).also { it.bindTerminalSn(request.terminalSn) }
     }
 
     /**
@@ -87,7 +91,7 @@ object PaymentRequestAdapter {
             notifyUrl = request.notifyUrl,
             requestTimeout = request.requestTimeout,
             printReceipt = request.printReceipt,
-        )
+        ).also { it.bindTerminalSn(request.terminalSn) }
     }
 
     /**
@@ -110,7 +114,7 @@ object PaymentRequestAdapter {
             requestTimeout = request.requestTimeout,
             printReceipt = request.printReceipt,
             signatureConfig = request.signatureConfig,
-        )
+        ).also { it.bindTerminalSn(request.terminalSn) }
     }
 
     /**
@@ -126,7 +130,7 @@ object PaymentRequestAdapter {
             attach = request.attach,
             notifyUrl = request.notifyUrl,
             printReceipt = request.printReceipt
-        )
+        ).also { it.bindTerminalSn(request.terminalSn) }
     }
 
     /**
@@ -146,7 +150,7 @@ object PaymentRequestAdapter {
             requestTimeout = request.requestTimeout,
             tipConfig = request.tipConfig,
             printReceipt = request.printReceipt,
-        )
+        ).also { it.bindTerminalSn(request.terminalSn) }
     }
 
     /**
@@ -171,7 +175,7 @@ object PaymentRequestAdapter {
             notifyUrl = request.notifyUrl,
             requestTimeout = request.requestTimeout,
             printReceipt = request.printReceipt,
-        )
+        ).also { it.bindTerminalSn(request.terminalSn) }
     }
 
     /**
@@ -184,7 +188,7 @@ object PaymentRequestAdapter {
             originalTransactionRequestId = request.originalTransactionRequestId,
             attach = request.attach,
             requestTimeout = request.requestTimeout
-        )
+        ).also { it.bindTerminalSn(request.terminalSn) }
     }
 
     /**
@@ -199,7 +203,7 @@ object PaymentRequestAdapter {
             tipAmount = request.tipAmount,
             attach = request.attach,
             requestTimeout = request.requestTimeout
-        )
+        ).also { it.bindTerminalSn(request.terminalSn) }
     }
 
     /**
@@ -213,6 +217,6 @@ object PaymentRequestAdapter {
             requestTimeout = request.requestTimeout,
             // MERCHANT/CUSTOMER are receipt copies, not batch report types — normalise to AUTO.
             printReceipt = request.resolvedPrintReceipt
-        )
+        ).also { it.bindTerminalSn(request.terminalSn) }
     }
 }

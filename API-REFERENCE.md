@@ -2,15 +2,31 @@
 
 > This document is the complete API reference for the Taplink Android SDK. For integration steps and usage patterns, see [README.md](./README.md).
 
+
+## SDK-managed version metadata (v1.1.1)
+
+Transaction requests automatically carry the TapLink SDK build version in `deviceInfo.sdkVersion`.
+Integrators do not configure this value. `DeviceInfo.sdkVersion` is read-only; legacy constructor
+and `copy` version inputs and deprecated `setSdkVersion` calls have no effect. Other device fields
+remain configurable; `appVersion` continues to identify the integrator app. `TaplinkConfig.version`
+retains its existing envelope-version behavior and does not override collected SDK metadata.
+
+For Host implementations, preserve the received sender version before constructing a local SDK
+`DeviceInfo`. A local model reports the Host dependency's build version, which can differ from
+the initiating SDK. The agreed backend field is `reqHead.semiIntegratedAppInfo.sdkVersion`.
+See [release notes](RELEASE-NOTES.md#v111) for migration details.
+
+
 ## Contents
 
 - [Callback Semantics](#callback-semantics)
 - [Request Models](#request-models)
 - [Response Models](#response-models)
 - [Error Models](#error-models)
-- [Data Models](#data-models)
+- [AmountInfo](#amountinfo) and [TransactionAmount](#transactionamount)
 - [LAN Discovery & Scan](#lan-discovery--scan)
 - [Enums](#enums)
+- [Store-and-Forward (SAF)](#store-and-forward-saf)
 
 ---
 
@@ -122,15 +138,18 @@ val amount = AmountInfo.of(1000L, "USD") // $10.00
 
 ### TipConfig
 
-Per-transaction tip configuration for interactive terminal tip collection. Controls where and how tip is captured, and the suggested tip options shown to the customer.
+Configures terminal tip collection and the optional adjustment policy for an online semi-integrated card Sale.
 
 | Field | Type | Default | Description |
 |------|------|---------|-------------|
-| `useHostConfig` | Boolean | `false` | Whether to use the terminal's tip configuration (true) or the request configuration (false). When `true`, all other fields are ignored and the terminal settings are used as-is. |
+| `useHostConfig` | Boolean | `false` | Selects terminal or per-request tip collection settings. On terminals that support sign-in policy, this also selects the source of the online card Sale adjustment switch. |
 | `onScreenTip` | Boolean | `false` | Whether to enable on-screen tip prompt. `true` → show terminal tip screen; `false` → customer writes tip on receipt. |
 | `tipMode` | TipMode | `ON_SALE` | When the tip is collected. `ON_SALE` — during sale; `AFTER_SALE` — via `TipAdjust` transaction after sale. |
 | `tipWithTax` | Boolean | `false` | Whether tip percentage is calculated on amount including tax. Only applies when `feeMode=RATE`. |
 | `suggestions` | TipSuggestions? | `null` | Predefined tip options shown to the customer. When `onScreenTip=true`, shown on screen; when `onScreenTip=false`, printed on receipt. |
+| `allowTipAdjustment` | Boolean? | `null` | Sale-only request switch. The SDK sends explicit booleans and omits a null value. |
+
+On Tapro terminals that support sign-in policy, `useHostConfig=true` selects the sign-in setting even when the request supplies a conflicting switch. With `useHostConfig=false` or omitted, Tapro selects the request switch. Tapro sends the selected boolean to the processor, including `false`, and omits the field if the selected source has no value. Older terminals that support only the per-Sale switch use the request value in both modes.
 
 **Example:**
 ```kotlin
@@ -175,7 +194,7 @@ Tip suggestion configuration for predefined tip options shown to the customer.
 | `notifyUrl` | String | No | Notification callback URL |
 | `requestTimeout` | Long | No | Request timeout in milliseconds |
 | `staffInfo` | StaffInfo | No | Staff information |
-| `tipConfig` | TipConfig | No | Tip configuration, mutually exclusive with `amount.tipAmount` |
+| `tipConfig` | TipConfig | No | With `amount.tipAmount` (including zero), only an adjustment switch without collection settings is allowed. |
 | `printReceipt` | PrintReceipt | No | Receipt print mode, defaults to AUTO |
 | `signatureConfig` | SignatureConfig | No | Per-transaction signature configuration (optional) |
 
@@ -484,12 +503,12 @@ All transaction operations return this object through `onSuccess`.
 
 | Field | Type | Description |
 |------|------|-------------|
-| `transactionResultCode` | String? | Transaction result code (e.g., "K004") |
+| `transactionResultCode` | String? | Transaction result code (e.g., "051") |
 | `transactionResultMsg` | String? | Transaction result message (same as `message` when failed) |
 | `description` | String? | Transaction description |
 | `attach` | String? | Additional data |
 
-> **Note**: When `result.isFailed()`, use `result.code` and `result.message` for error analysis. The `message` field contains the detailed error info (e.g., "K004: Insufficient funds (051)").
+> **Note**: When `result.isFailed()`, use `result.code` and `result.message` for error analysis. The `message` field contains the detailed error info (e.g., "051: Insufficient funds").
 
 #### Batch close / tip / refund fields
 
@@ -690,6 +709,14 @@ data class DiscoveredService(
 
 Delivered to `DiscoveryListener.onError` (LAN discovery/scan) and `ConnectionListener.onError` (connection lifecycle).
 
+For LAN connections with `autoReconnect = true`, a failed handshake to an old endpoint remains
+part of the ongoing recovery attempt. It does not emit `onError` or `onDisconnected` before
+trying the same terminal at its discovered endpoint. Successful recovery emits `onConnected`;
+failed recovery emits a final `onError` and releases waiting connection callers. Disabling
+`autoReconnect` preserves direct failure reporting. Established-link errors and transaction
+fast recovery retain their existing behavior. Callbacks can run on background threads;
+dispatch UI changes to the main thread.
+
 | Field | Type | Description |
 |------|------|-------------|
 | `code` | String | Error code (see below) |
@@ -885,6 +912,84 @@ Indicates the status after follow-up actions on the original transaction. Return
 
 ---
 
+## Store-and-Forward (SAF)
+
+SAF requires Tapro v1.0.6 or later on the payment terminal.
+
+`TaplinkClient` exposes the following typed SAF operations. All control calls require the
+currently connected terminal; unlike `getTerminalInfo`, they do not auto-connect or switch peers.
+Their callbacks use `onSuccess(result)` / `onFailure(PaymentError)` and may run on a background
+thread.
+
+| Operation | Request | Callback result |
+|---|---|---|
+| `getOfflineMode` / `setOfflineMode` | none / `SetOfflineModeRequest` | `OfflineModeResult` |
+| `getSafConfig` / `saveSafConfig` | none / `SaveSafConfigRequest` | `SafConfigResult` |
+| `getSafUploadMode` / `setSafUploadMode` | none / `SetSafUploadModeRequest` | `SafUploadModeResult` |
+| `listSafPending` / `listSafTransactions` | `SafPageRequest` / `SafTransactionsQuery` | `SafPendingPage` / `SafTransactionsPage` |
+| `uploadSafTransaction` | `UploadSafTransactionRequest` | `PaymentResult` |
+| `startSafUploadAll` / `getSafUploadTask` | `SafUploadAllRequest` / `SafUploadTaskQuery` | `SafUploadTaskResult` |
+
+`SafUploadTaskQuery` must contain exactly one of `uploadTaskId` or `operationId`. If neither
+or both are provided, `getSafUploadTask` reports error `301` through
+`SafUploadTaskCallback.onFailure`; it does not throw an argument exception.
+
+`SaleRequest.safMode` and `PaymentRequest.safMode` accept `ONLINE_ONLY`,
+`OFFLINE_ONLY`, or `null`. Only Sale supports this field. The existing offline-acceptance
+confirmation and App-to-App `CUSTOM` flow retain their documented entry conditions.
+
+### Result contract
+
+Sale, query, a completed single upload, history items, task items, and final notifications
+use `PaymentResult`. `safStatus=APPROVED` identifies known local SAF acceptance.
+A confirmed local void uses `safStatus=VOIDED`. A backend result includes `safStatus` only
+when its SAF origin is known. `transactionStatus`, transaction result codes, and credentials
+preserve the corresponding interface values. Missing optional fields are omitted from JSON
+and exposed as `null`, including `transactionStatus`, `createTime`, and `completeTime`.
+
+`amount` uses `TransactionAmount` in integer smallest-currency units. Available card
+details use `cardInfo`. `SafPendingPage.items` contains `SafPendingItem` with six fields
+`transactionRequestId`, `referenceOrderId`, `safStatus`, `amount`, `createTime`, and
+`cardInfo` containing the masked PAN. This page lists locally processable records.
+`SafTransactionsPage.items` contains backend history as `PaymentResult`.
+`SafTransactionsQuery.Builder.setTransactionStatus(...)` accepts the supported backend
+statuses `SUCCESS`, `FAILED`, and `PROCESSING`.
+
+### Query and recovery
+
+Query uses the caller's original `transactionRequestId`. With both IDs supplied, Tapro
+checks the original request ID locally, then uses the original query parameters if the
+record is absent. A query by `transactionId` alone follows the existing backend path.
+Tapro retains its authentication and admission checks. Read errors and unconfirmed local
+records return query errors. Backend errors preserve the backend code and message.
+
+A single-upload communication failure retains `PaymentError.transactionRequestId`.
+Query that original transaction to recover the result.
+After an authoritative final success or failure, Tapro delivers the saved response and removes
+the local record. Unknown upload outcomes retain the local record. Confirmed local voids
+remain queryable as `VOIDED` until Tapro attempts cleanup immediately before an eligible
+batch close. Cleanup failure still allows that batch close to reach the gateway.
+
+### Task and notification
+
+`SafUploadTaskResult` has eight fields including `uploadTaskId`, `operationId`, `status`,
+`totalCount`, `finalCount`, `pendingCount`, `items`, and `errors`.
+`status` is `RUNNING`, `COMPLETED`, or `COMPLETED_WITH_PENDING`.
+`finalCount` counts distinct selected IDs with an obtained final success or failure.
+`pendingCount` counts selected records still retained locally, including soft voids.
+`items` is `List<PaymentResult>`. `errors` is `List<SafUploadError>`, whose fields are
+`transactionRequestId`, `errorCode`, and `errorMessage`.
+
+`registerSafResultCallback` receives `onFinalResult(PaymentResult)` once per original
+transaction ID. A single upload also returns its own operation callback once. Read progress
+through task queries. Matching terminal notifications are deduplicated while the subscription
+is active. Query recovers an outcome after connection loss.
+
+Error `317` carries the pending-block flag and summary. Upload operation errors carry
+`operationId` / `uploadTaskId` when available for task recovery. Configuration limits remain
+positive integer smallest-currency units. During lifecycle cleanup call
+`removeSafResultCallback()`, `disconnect()`, and `removeConnectionListener()`.
+
 ## Related Documents
 
 - [README.md](./README.md) — Integration guide and usage examples
@@ -894,3 +999,19 @@ Indicates the status after follow-up actions on the original transaction. Return
 ---
 
 *SDK version: 1.0.8*
+
+
+### Field setter ownership
+
+Existing public configuration, request, and common-model field setters update the
+receiver and return it. Both `config.setTimeout(30);` and chained calls are supported.
+Runtime APIs such as `setConnectionListener()` retain their existing return signatures.
+Finish configuring before `TaplinkSDK.init()` and request submission. Initialization
+captures configuration values; changing the caller's config afterward does not update
+the active SDK. Submitted requests snapshot mutable payload fields before async work.
+
+Use `copy()` before setters to prepare independent top-level values. It remains shallow.
+Value getters, constructors, `copy`/`componentN`, and fluent signatures remain available;
+converted classes are no longer Kotlin data classes for reflection (`isData` is false).
+Do not mutate these objects while they are keys in hash collections. Serialize writes;
+production logging must remain disabled (`logEnabled = false`). Timeout units and payment semantics are unchanged.

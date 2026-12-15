@@ -2,7 +2,18 @@
 
 package com.sunmi.tapro.taplink.sdk.manager
 
+import com.sunmi.tapro.taplink.communication.interfaces.IServiceKernel
+import com.sunmi.tapro.taplink.sdk.model.request.PaymentRequest
+import com.sunmi.tapro.taplink.sdk.protocol.ProtocolRequestBuilder
+import com.sunmi.tapro.taplink.sdk.util.TaplinkJsonBridge
+import com.sunmi.tapro.taplink.communication.interfaces.InnerCallback
+import org.json.JSONObject
 import android.content.Context
+import android.os.SystemClock
+import com.sunmi.tapro.taplink.sdk.protocol.SignedSessionControl
+import com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import com.sunmi.tapro.taplink.sdk.callback.ConnectionListener
 import com.sunmi.tapro.taplink.sdk.callback.DiscoveryListener
 import com.sunmi.tapro.taplink.sdk.config.ConnectionConfig
@@ -21,8 +32,6 @@ import com.sunmi.tapro.taplink.communication.protocol.ProtocolManager
 import com.sunmi.tapro.taplink.communication.util.LogUtil
 import com.sunmi.tapro.taplink.communication.interfaces.ConnectionCallback as ServiceConnectionCallback
 import com.sunmi.tapro.taplink.communication.enums.InnerErrorCode
-import com.sunmi.tapro.taplink.communication.lan.LanClientKernel
-import com.sunmi.tapro.taplink.communication.lan.LanConnectionOptions
 import com.sunmi.tapro.taplink.communication.lan.discovery.ServiceDiscoveryManager
 import com.sunmi.tapro.taplink.sdk.scanner.QrScanCoordinator
 import kotlinx.coroutines.*
@@ -40,10 +49,56 @@ import kotlin.coroutines.resume
  * @authorTapro Team
  * @since 2025-12-22
  */
-class ConnectionManager(
+class ConnectionManager internal constructor(
     private val config: TaplinkConfig,
-    private val context: Context
-) {
+    private val context: Context,
+    private val kernelAccess: ServiceKernelAccess,
+    private val sdkScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+) : RecoveryHost {
+    constructor(config: TaplinkConfig, context: Context) : this(config, context, LegacyServiceKernelAccess)
+
+    internal fun serviceKernel(): TaplinkServiceKernel? = kernelAccess.current()
+
+    @Volatile
+    internal var terminalControl: TerminalControl? = null
+        private set
+
+    @Volatile private var boundTerminalSn: String? = null
+    @Volatile private var faultedRequest: TerminalRequestReference? = null
+    internal var dispatchRecoveredResult: ((() -> Unit) -> Unit) = { it() }
+
+    private class Attempt(val bounded: Boolean, val requiresVerification: Boolean, val generation: Long, val resuming: Boolean) {
+        @Volatile var ready = false
+        @Volatile var identityVerified = false
+        @Volatile var player: SubScreenPlayer? = null
+        @Volatile var playerDeadline = Long.MAX_VALUE
+        val recoveredFrames = ArrayDeque<ByteArray>()
+        var deliveryReleased = false
+        @Volatile var deadline = if (bounded) SystemClock.elapsedRealtime() + 10_000L else Long.MAX_VALUE
+        val preflightStarted = AtomicBoolean(false)
+        val pending = AtomicBoolean(true)
+        @Volatile var timer: Job? = null
+        @Volatile var control: NonLanTerminalControl? = null
+    }
+
+    @Volatile private var attempt: Attempt? = null
+    @Volatile private var hasManagedAttempt = false
+
+    internal fun quickConnect(config: ConnectionConfig, listener: ConnectionListener, expectedTerminalSn: String? = null): () -> Unit {
+        val session = connectInternal(config, listener, quick = true, expectedTerminalSn = expectedTerminalSn)
+        return { if (session != null && attempt === session && session.pending.compareAndSet(true, false)) disconnect() }
+    }
+
+    internal var protectedSwitchTargets: () -> Set<String> = { emptySet() }
+
+    internal fun afterSwitchAvailable(sn: String, resume: () -> Unit) {
+        val owner = attempt ?: return
+        sdkScope.launch(Dispatchers.Default) {
+            do { delay(50) } while (attempt === owner && sn in protectedSwitchTargets())
+            if (attempt === owner && owner.ready) resume()
+        }
+    }
+
     private val TAG = "ConnectionManager"
 
     /**
@@ -117,6 +172,13 @@ class ConnectionManager(
     private var paymentManager: PaymentManager? = null
 
     /**
+     * OPT-R1: 是否正在执行「交易中单次快速恢复」。用于防止快速恢复与常规重连
+     * （ReconnectManager）叠加触发双重重连，以及防止恢复期间的重入。
+     */
+    @Volatile
+    private var isFastRecovering = false
+
+    /**
      * Connection status change listener for PaymentManager
      * Called when connection status changes to CONNECTED
      */
@@ -152,9 +214,34 @@ class ConnectionManager(
     private var discoveryJob: Job? = null
 
     /**
-     * Coroutine scope for auto-discover and scan-and-connect operations.
+     * SPEC-ESTABLISHED-RECOVERY-001 R3 hard gate: whether this logical session has ever reached
+     * CONNECTED. Only an established session can be recovered; a never-established fault keeps the
+     * existing first-connect strategy. Reset to false on explicit disconnect() / new-config connect().
      */
-    private val sdkScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    @Volatile
+    private var hasEverEstablishedThisSession = false
+
+    /** Monotonic logical-session id, bumped when a fresh session begins (new-config connect/disconnect). */
+    private val sessionIdCounter = java.util.concurrent.atomic.AtomicLong(0)
+    private val sessionIdentityLock = Any()
+
+    @Volatile
+    private var currentSessionId: Long = 0
+
+    /**
+     * SPEC-ESTABLISHED-RECOVERY-001 R8: trusted identity anchor captured when the connection first
+     * reached CONNECTED, used to validate that a recovery rebuild reconnected to the SAME terminal.
+     */
+    @Volatile
+    private var establishedTerminalIdentity:
+        com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity? = null
+
+    /**
+     * The single owner of established-connection fault recovery (SPEC-ESTABLISHED-RECOVERY-001).
+     * Lazily held so tests and the kernel wiring can observe recovery state.
+     */
+    private val establishedRecoveryCoordinator: EstablishedRecoveryCoordinator =
+        EstablishedRecoveryCoordinator(this, SystemRecoveryClock(), sdkScope)
 
     init {
         LogUtil.d(TAG, "ConnectionManager initialized")
@@ -179,6 +266,24 @@ class ConnectionManager(
         // If still no config, create default based on TaplinkConfig connection mode
         if (actualConfig == null) {
             actualConfig = createDefaultConnectionConfig()
+        }
+
+        // SPEC-ESTABLISHED-RECOVERY-001 R9: a connect() issued while an established-fault recovery is
+        // active and asking for the SAME config joins the current episode's single terminal outcome
+        // rather than opening a second transport. A DIFFERENT config supersedes recovery (fence it)
+        // and starts a fresh session below.
+        if (establishedRecoveryCoordinator.isRecovering()) {
+            val sameConfig = currentConnectionConfig?.isEquivalentTo(actualConfig) == true
+            if (sameConfig) {
+                if (establishedRecoveryCoordinator.joinIfRecovering(listener)) {
+                    return
+                }
+            } else {
+                establishedRecoveryCoordinator.onExplicitDetachOrDisconnect()
+                hasEverEstablishedThisSession = false
+                establishedTerminalIdentity = null
+                advanceSessionIdentity()
+            }
         }
 
         // Self-heal a STALE CONNECTING/WAIT_CONNECTING state before deciding how to connect.
@@ -233,7 +338,7 @@ class ConnectionManager(
                 if (inProgressConfig == null || actualConfig.isEquivalentTo(inProgressConfig)) {
                     // Same connection request already in flight: queue this listener.
                     LogUtil.w(TAG, "Connection already in progress (same config), adding listener to queue")
-                    pendingConnectionListeners.add(listener)
+                    synchronized(pendingConnectionListeners) { pendingConnectionListeners.add(listener) }
                     LogUtil.d(TAG, "Added listener to pending connection queue, total: ${pendingConnectionListeners.size}")
                     return
                 } else {
@@ -283,7 +388,7 @@ class ConnectionManager(
     /**
      * Internal connection method
      */
-    private fun connectInternal(config: ConnectionConfig?, listener: ConnectionListener) {
+    private fun connectInternal(config: ConnectionConfig?, listener: ConnectionListener, quick: Boolean = false, expectedTerminalSn: String? = null): Attempt? {
         // Save config for connection state tracking
         val connectionConfig = config
         // Reset mode cache before this connection attempt computes the effective mode.
@@ -297,6 +402,7 @@ class ConnectionManager(
         }
 
         if (this.config.appId.isBlank() || this.config.secretKey.isBlank()) {
+            LogUtil.w(TAG, "connect failed: credentials missing (${InnerErrorCode.E201.code})")
             // Reset status on error
             updateConnectionStatus(ConnectionStatus.DISCONNECTED, listener = listener)
             listener.onError(
@@ -305,7 +411,7 @@ class ConnectionManager(
                     InnerErrorCode.E201.description
                 )
             )
-            return
+            return null
         }
 
         // Build protocol string based on ConnectionConfig (single, explicit protocol).
@@ -316,8 +422,11 @@ class ConnectionManager(
             reconnectManager?.getContext()
         )
         currentConnectionMode = connectionMode
+        // SPEC-SDK-LOG-PULL-001 R20 ②：选定的连接模式与协议（协议串含局域网地址，不含凭证）
+        LogUtil.i(TAG, "connect dispatch: mode=$connectionMode, protocol=$protocol, quick=$quick")
         currentAppToAppMode = if (connectionMode == ConnectionMode.APP_TO_APP.name) {
-            val resolvedMode = connectionConfig?.appToAppMode ?: AppToAppMode.CUSTOM
+            val resolvedMode = connectionConfig?.appToAppMode
+                ?.takeIf { it == AppToAppMode.CUSTOM } ?: AppToAppMode.CUSTOM
             LogUtil.d(TAG, "Resolved App-to-App mode on connect: $resolvedMode")
             resolvedMode
         } else {
@@ -331,6 +440,7 @@ class ConnectionManager(
 
         // Validate protocol format
         if (!ProtocolManager.isValidProtocol(protocol)) {
+            LogUtil.w(TAG, "connect failed: invalid protocol (${InnerErrorCode.E302.code}): $protocol")
             // Reset status on error
             updateConnectionStatus(ConnectionStatus.DISCONNECTED, listener = listener)
             listener.onError(
@@ -339,14 +449,56 @@ class ConnectionManager(
                     "${InnerErrorCode.E302.description}:$protocol"
                 )
             )
-            return
+            return null
         }
 
         // Validate status consistency before connecting
         validateStatusConsistency()
 
         // Connect through ServiceKernel
-        val serviceKernel = TaplinkServiceKernel.getInstance()
+        val serviceKernel = serviceKernel()
+
+        val deferLanHandshakeFailure = connectionMode == ConnectionMode.LAN.name &&
+            connectionConfig?.autoReconnect != false && !isFastRecovering && !quick
+        val connectionEstablished = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        val signed = connectionConfig?.sessionControlEnabled == true && connectionMode != ConnectionMode.LAN.name
+        val recoveryEpoch = establishedRecoveryCoordinator.currentEpoch()
+        val recovering = recoveryEpoch != 0L || isFastRecovering
+        val previous = terminalControl as? NonLanTerminalControl
+        val original = if (recovering) faultedRequest ?: paymentManager?.originalRequest() else null
+        attempt?.timer?.cancel()
+        val targetSn = boundTerminalSn ?: expectedTerminalSn
+        val subScreen = connectionMode == ConnectionMode.SUB_SCREEN.name
+        val nonLan = connectionMode != ConnectionMode.LAN.name
+        val session = Attempt(signed || quick, nonLan || quick || targetSn != null || subScreen,
+            physicalGeneration.incrementAndGet(), recovering && original != null)
+        attempt = session
+        hasManagedAttempt = true
+        terminalControl = null
+
+        fun failHandshake(reason: String) {
+            if (attempt !== session || !session.pending.compareAndSet(true, false)) return
+            session.timer?.cancel()
+            if (recoveryEpoch != 0L) {
+                establishedRecoveryCoordinator.rejectRebuild(recoveryEpoch)
+                return
+            }
+            serviceKernel?.getCurrentServiceKernel()?.disconnect()
+            if (recovering) return
+            val code = when {
+                quick -> InnerErrorCode.E212.code
+                session.identityVerified && subScreen -> SubScreenPlayer.CONNECTION_ERROR
+                else -> InnerErrorCode.E214.code
+            }
+            paymentManager?.failUnsentTransaction(code, reason)
+            updateConnectionStatus(ConnectionStatus.ERROR, errorCode = ConnectionError(code, reason), listener = listener)
+        }
+
+        if (session.bounded) session.timer = sdkScope.launch(Dispatchers.Default) {
+            delay((session.deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+            failHandshake("Terminal connection confirmation timed out")
+        }
 
         // Connect first, kernel will be created inside TaplinkServiceKernel.connect()
         serviceKernel?.connect(
@@ -355,47 +507,193 @@ class ConnectionManager(
             this.config.secretKey,
             this.config.taproAppWidthRatio,
             lanConnectionOptions = if (connectionMode == ConnectionMode.LAN.name) {
-                LanConnectionOptions(
-                    allowServiceDiscoveryFallback = connectionConfig?.autoReconnect != false,
-                    enableServiceMonitoring = connectionConfig?.autoReconnect != false
+                LanTerminalControl.options(
+                    intent = if (isFastRecovering || establishedRecoveryCoordinator.isRecovering()) "RECOVER"
+                        else if (quick) "QUICK" else "EXPLICIT",
+                    recoveryRequest = { original },
+                    allowDiscovery = !quick && connectionConfig?.autoReconnect != false,
+                    deferFailure = deferLanHandshakeFailure
                 )
             } else {
                 null
             },
+            recoveryAttempt = recovering,
             connectionCallback = object : ServiceConnectionCallback {
                 override fun onConnected(extraInfoMap: Map<String, String?>?) {
-                    // Sync status after connection success
-                    syncStatusFromKernel()
-
-                    // Register data receiver
-                    registerDataReceiver()
-
-                    // ExtractTapro version and device ID from extraInfoMap if available.
-                    // In APP_TO_APP mode,Tapro returns these via getExtraInfos() AIDL method
-                    // at connection time. For LAN/Cable modes, extraInfoMap does not contain
-                    // version info — it will be populated later from the first INIT response.
-                    val deviceId = extraInfoMap?.get(EXTRA_KEY_DEVICE_ID) ?: "unknown"
-                    val taproVersion = extraInfoMap?.get(EXTRA_KEY_TAPRO_VERSION) ?: "unknown"
-
-                    connectedDeviceId = deviceId
-                    connectedTaproVersion = taproVersion
-                    currentConnectionConfig = connectionConfig
-
-                    if (taproVersion != "unknown") {
-                        LogUtil.d(TAG, "Tapro version obtained at connect: $taproVersion, deviceId: $deviceId")
-                    } else {
-                        LogUtil.d(TAG, "Physical connection established, Tapro version will be obtained on first transaction (INIT)")
+                    if (attempt !== session || !session.pending.get()) return
+                    if (!session.preflightStarted.compareAndSet(false, true)) return
+                    // Wait before CONNECT can move the Host reply channel away from an original request.
+                    val protected = if (nonLan && !quick && !recovering) protectedSwitchTargets() else emptySet()
+                    if (protected.isNotEmpty()) {
+                        val reportedSn = extraInfoMap?.get(EXTRA_KEY_DEVICE_ID)?.takeUnless { it.isBlank() || it == "unknown" }
+                        if (reportedSn == null || reportedSn in protected) {
+                            session.timer?.cancel()
+                            val physicalCallback = this
+                            sdkScope.launch(Dispatchers.Default) {
+                                val kernel = serviceKernel.getCurrentServiceKernel() ?: return@launch
+                                val sn = try {
+                                    reportedSn ?: probeSwitchIdentity(session, kernel, connectionMode.orEmpty())
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (error: Exception) {
+                                    LogUtil.w(TAG, "Switch identity probe failed: ${error.javaClass.simpleName}")
+                                    null
+                                }
+                                while (attempt === session && session.pending.get() && sn != null && sn in protectedSwitchTargets()) delay(50)
+                                if (attempt !== session || !session.pending.get()) return@launch
+                                if (session.bounded) {
+                                    session.deadline = SystemClock.elapsedRealtime() + 10_000L
+                                    session.timer = launch { delay(10_000L); failHandshake("Terminal connection confirmation timed out") }
+                                }
+                                physicalCallback.beginHandshake(if (sn == null) extraInfoMap else extraInfoMap.orEmpty() + (EXTRA_KEY_DEVICE_ID to sn))
+                            }
+                            return
+                        }
                     }
+                    beginHandshake(extraInfoMap)
+                }
 
-                    updateConnectionStatus(
-                        ConnectionStatus.CONNECTED,
-                        deviceId = deviceId,
-                        taproVersion = taproVersion,
-                        listener = listener
-                    )
+                private fun beginHandshake(extraInfoMap: Map<String, String?>?) {
+                    if (attempt !== session || !session.pending.get()) return
+                    val kernel = serviceKernel.getCurrentServiceKernel() ?: return
+                    fun complete(control: TerminalControl?) {
+                        if (attempt !== session) return
+                        if (session.bounded && SystemClock.elapsedRealtime() >= session.deadline) {
+                            failHandshake("Terminal connection confirmation timed out")
+                            return
+                        }
+                        if (targetSn != null && control?.terminalSn != targetSn ||
+                            recovering && previous != null && control is NonLanTerminalControl &&
+                            (control.terminalSn != previous.terminalSn || control.hostInstanceId != previous.hostInstanceId)) {
+                            failHandshake("Terminal identity mismatch")
+                            return
+                        }
+                        if (!session.pending.get() || session.identityVerified) return
+                        session.identityVerified = true
+                        fun publish() {
+                            val deadline = minOf(session.deadline, session.playerDeadline)
+                            if (attempt !== session || (deadline != Long.MAX_VALUE && SystemClock.elapsedRealtime() >= deadline)) {
+                                failHandshake("Terminal connection confirmation timed out")
+                                return
+                            }
+                            if (!session.pending.compareAndSet(true, false)) return
+                            session.timer?.cancel()
+                            connectionEstablished.set(true)
+                            terminalControl = control
+                            control?.let { boundTerminalSn = it.terminalSn }
+                            paymentManager?.bindTerminalControl(control, connectionConfig)
+                            val deviceId = control?.terminalSn ?: extraInfoMap?.get(EXTRA_KEY_DEVICE_ID) ?: "unknown"
+                            val version = extraInfoMap?.get(EXTRA_KEY_TAPRO_VERSION) ?: "unknown"
+                            connectedDeviceId = deviceId
+                            connectedTaproVersion = version
+                            currentConnectionConfig = connectionConfig?.snapshotForSession()
+                            session.ready = true
+                            updateConnectionStatus(ConnectionStatus.CONNECTED, deviceId = deviceId,
+                                taproVersion = version, listener = listener)
+                        }
+                        if (!subScreen) {
+                            publish()
+                            return
+                        }
+                        val version = extraInfoMap?.get(EXTRA_KEY_TAPRO_VERSION)
+                        // A verified peer can report a development version. Confirm the player by its own reply.
+                        if (control == null && version != null && version != "unknown" && !SubScreenPlayer.supportsVersion(version)) {
+                            failHandshake("Tapro $version does not support the USB screen player")
+                            return
+                        }
+                        try {
+                            session.playerDeadline = minOf(session.deadline, SystemClock.elapsedRealtime() + SubScreenPlayer.TIMEOUT_MS)
+                            val player = SubScreenPlayer(this@ConnectionManager.config) { error ->
+                                if (error == null) publish() else failHandshake(error)
+                            }
+                            session.player = player
+                            session.timer?.cancel()
+                            session.timer = sdkScope.launch(Dispatchers.Default) {
+                                delay((session.playerDeadline - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+                                failHandshake("USB screen player confirmation timed out")
+                            }
+                            player.open(kernel)
+                        } catch (e: Exception) {
+                            failHandshake(e.message ?: "USB screen player could not be opened")
+                        }
+                    }
+                    val discover = nonLan && (!recovering || previous != null)
+                    if (signed || discover) {
+                        val decided = AtomicBoolean(false)
+                        fun confirmed(control: NonLanTerminalControl) {
+                            if (decided.compareAndSet(false, true)) {
+                                session.timer?.cancel()
+                                complete(control)
+                            }
+                        }
+                        if (!session.bounded) {
+                            session.timer = sdkScope.launch(Dispatchers.Default) {
+                                delay(10_000L)
+                                if (attempt !== session || !decided.compareAndSet(false, true)) return@launch
+                                if (previous == null && targetSn == null && !recovering) {
+                                    complete(null)
+                                } else failHandshake("Terminal connection confirmation timed out")
+                            }
+                        }
+                        try {
+                            val wire = SignedSessionControl(this@ConnectionManager.config.appId,
+                                this@ConnectionManager.config.secretKey, SignedSessionControl.clientInstanceId(context),
+                                this@ConnectionManager.config.version, session.generation)
+                            val hint = targetSn ?: previous?.terminalSn ?: extraInfoMap?.get(EXTRA_KEY_DEVICE_ID)
+                                ?.takeUnless { it.isBlank() || it == "unknown" }
+                            // A busy rejection has no SN. Address CONNECT to a known SN so a
+                            // signed BUSY can only defer the switch for that particular terminal.
+                            val candidates = if (!quick && !recovering && hint == null)
+                                protectedSwitchTargets().iterator() else emptySet<String>().iterator()
+                            var probingCandidate = candidates.hasNext()
+                            var requestedSn = if (probingCandidate) candidates.next() else hint
+                            lateinit var adapter: NonLanTerminalControl
+                            adapter = NonLanTerminalControl(wire, kernel, session.generation.toString(), ::confirmed) { reason ->
+                                if (attempt === session && session.pending.get() && !decided.get()) {
+                                    when {
+                                        probingCandidate && reason == "TERMINAL_MISMATCH" -> {
+                                            probingCandidate = candidates.hasNext()
+                                            requestedSn = if (probingCandidate) candidates.next() else null
+                                            adapter.connect(requestedSn)
+                                        }
+                                        !quick && !recovering && reason == "TERMINAL_BUSY" &&
+                                            requestedSn != null && requestedSn in protectedSwitchTargets() -> {
+                                            val waitingFor = requestedSn
+                                            session.timer?.cancel()
+                                            sdkScope.launch(Dispatchers.Default) {
+                                                while (attempt === session && session.pending.get() &&
+                                                    waitingFor in protectedSwitchTargets()) delay(50)
+                                                if (attempt !== session || !session.pending.get()) return@launch
+                                                if (session.bounded) session.deadline = SystemClock.elapsedRealtime() + 10_000L
+                                                session.timer = launch {
+                                                    delay(10_000L)
+                                                    if (decided.compareAndSet(false, true)) failHandshake("Terminal connection confirmation timed out")
+                                                }
+                                                adapter.connect(waitingFor)
+                                            }
+                                        }
+                                        decided.compareAndSet(false, true) -> failHandshake(reason)
+                                    }
+                                }
+                            }
+                            session.control = adapter
+                            registerDataReceiver()
+                            if (recovering && original != null) {
+                                if (previous == null) failHandshake("Missing original terminal identity")
+                                else adapter.recover(previous.terminalSn, previous.hostInstanceId, original)
+                            } else adapter.connect(requestedSn)
+                        } catch (e: Exception) {
+                            failHandshake(e.message ?: "Terminal confirmation failed")
+                        }
+                    } else {
+                        registerDataReceiver()
+                        complete(LanTerminalControl.from(kernel))
+                    }
                 }
 
                 override fun onWaitingConnect() {
+                    if (attempt !== session || !session.pending.get()) return
+                    registerDataReceiver()
                     // Setup service address change listener during connection waiting phase
                     // At this point LanClientKernel has been created and assigned to currentServiceKernel
                     // This allows earlier detection of service address changes, even during connection process
@@ -403,7 +701,7 @@ class ConnectionManager(
 
                     // Setup status listener as soon as kernel is created
                     // Kernel is created in TaplinkServiceKernel.connect() before this callback
-                    setupKernelStatusListener()
+                    setupKernelStatusListener(deferLanHandshakeFailure)
 
                     updateConnectionStatus(
                         ConnectionStatus.WAIT_CONNECTING,
@@ -413,14 +711,86 @@ class ConnectionManager(
                 }
 
                 override fun onDisconnected(code: String, msg: String) {
+                    LogUtil.i(TAG, "kernel disconnected: code=$code, msg=$msg, current=${attempt === session}")
+                    if (attempt !== session) return
+                    if (session.requiresVerification && !session.ready && (session.preflightStarted.get() || session.bounded || !session.pending.get())) {
+                        failHandshake(msg)
+                        return
+                    }
                     val reason = "Code: $code, Message: $msg"
+                    val rejectedControl = LanTerminalControl.failure(serviceKernel()?.getCurrentServiceKernel())
+                    if (rejectedControl != null) {
+                        // A structured ownership rejection is terminal for this attempt; never retry takeover.
+                        paymentManager?.failUnsentTransaction(InnerErrorCode.E214.code, rejectedControl)
+                        connectionStatus = ConnectionStatus.DISCONNECTED
+                        listener.onError(ConnectionError(InnerErrorCode.E214.code, rejectedControl, deviceId = connectedDeviceId))
+                        return
+                    }
+                    val revokedReason = LanTerminalControl.revoked(serviceKernel()?.getCurrentServiceKernel())
+                    if (revokedReason != null) {
+                        // LAN-RC1 / AC33-1: ownership takeover terminates this session cleanly without
+                        // triggering silent recovery, background discovery, or auto-reconnect.
+                        val revokedMessage = "Code: ${InnerErrorCode.E213.code}, Message: ${InnerErrorCode.E213.description}:$revokedReason"
+                        val old = attempt
+                        attempt = null
+                        old?.pending?.set(false)
+                        old?.timer?.cancel()
+                        terminalControl = null
+                        establishedRecoveryCoordinator.onExplicitDetachOrDisconnect()
+                        hasEverEstablishedThisSession = false
+                        establishedTerminalIdentity = null
+                        advanceSessionIdentity()
+                        reconnectManager?.disconnect()
+                        clearServiceAddressChangeListener()
+                        paymentManager?.failUnsentTransaction(InnerErrorCode.E213.code, revokedMessage)
+                        updateConnectionStatus(
+                            ConnectionStatus.DISCONNECTED,
+                            reason = revokedMessage,
+                            listener = listener
+                        )
+                        val pendingListeners = takePendingConnectionListeners()
+                        notifyDistinctConnectionDisconnects(
+                            pendingListeners,
+                            revokedMessage,
+                            alreadyNotified = listOfNotNull(listener, connectionListener)
+                        ) { exception ->
+                            LogUtil.e(TAG, "Error notifying pending disconnect listener: ${exception.message}")
+                        }
+                        connectedDeviceId = null
+                        connectedTaproVersion = null
+                        currentConnectionMode = null
+                        currentAppToAppMode = null
+                        currentConnectionConfig = null
+                        syncStatusFromKernel()
+                        return
+                    }
+
+                    // SPEC-ESTABLISHED-RECOVERY-001 R5/R6: an established-connection fault is owned by
+                    // the recovery coordinator. Claiming the epoch is synchronous and happens BEFORE
+                    // any classification, public callback, payment cleanup or ReconnectManager entry.
+                    // On an established fault we early-return: no onError, no transient onDisconnected,
+                    // no failAllPendingTransactions, no fast-recovery, no updateConnectionStatus here.
+                    if (establishedRecoveryCoordinator.interceptIfEstablishedFault(
+                            TransportFaultEvent(
+                                sessionId = currentSessionId,
+                                epoch = establishedRecoveryCoordinator.currentEpoch(),
+                                code = code,
+                                msg = msg,
+                                established = hasEverEstablishedThisSession,
+                                usbDeviceDetached = isUsbDeviceDetached()
+                            )
+                        )
+                    ) {
+                        syncStatusFromKernel()
+                        return
+                    }
 
                     // Determine if this is a connection error or normal disconnect
                     val isConnectionError = isConnectionError(code, msg)
 
                     if (isConnectionError) {
-                        // Immediately trigger all pending transaction callbacks (when target process crashes)
-                        paymentManager?.failAllPendingTransactions(code, msg)
+                        // A failed connection can reject unsent work; submitted callbacks survive it (D12).
+                        paymentManager?.failUnsentTransaction(code, msg)
 
                         // Attribute the error to the ACTIVE connection's device identity only.
                         // In LAN mode the live device id may be absent, so fall back to the
@@ -438,13 +808,16 @@ class ConnectionManager(
                         // explicitly terminate that state and fail listeners queued during the
                         // attempt. Otherwise a later connect() with the same config is accepted
                         // into the pending queue forever.
-                        reconnectManager?.onReconnectFailed(connectionError)
-
-                        updateConnectionStatus(
-                            ConnectionStatus.ERROR,
-                            errorCode = connectionError,
-                            listener = listener
-                        )
+                        if (deferLanHandshakeFailure && !connectionEstablished.get()) {
+                            notifyLanRecoveryFailure(connectionError, listener)
+                        } else {
+                            reconnectManager?.onReconnectFailed(connectionError)
+                            updateConnectionStatus(
+                                ConnectionStatus.ERROR,
+                                errorCode = connectionError,
+                                listener = listener
+                            )
+                        }
 
                         // Clean up resources
                         connectedDeviceId = null
@@ -453,6 +826,47 @@ class ConnectionManager(
                         currentAppToAppMode = null
                         currentConnectionConfig = null
                     } else {
+                        // OPT-R1: 交易进行中发生被动断开时，先尝试一次「原连接配置快速重连」，
+                        // 不走 mDNS 发现、预算 10s。适用于所有连接模式（LAN / Cable 三子协议 /
+                        // App-to-App / Cloud），不再以连接模式门控——Cable 拔线/VSP 自愈同样需要
+                        // 走快恢路径，才能让 isSelfHealing 守卫生效（快恢期间不清交易回调、不清终态
+                        // 去重集），使 Host 侧 traceId 锚点重指的续推事件能被 SDK 回调命中。触发条件：
+                        //   1) autoReconnect 已开启（按产品要求，仅在开启时做交易中快速恢复）；
+                        //   2) 确有在途交易；
+                        //   3) 非用户主动断开；
+                        //   4) 未在快速恢复 / 常规重连中；
+                        //   5) 有可复用的连接配置。
+                        // 本分支（normalDisconnect）本身即「已建立连接后的被动/正常断开」，涵盖
+                        // 1006 等真实掉线码。成功则维持连接、不进入 ReconnectManager；失败则直接
+                        // 向用户报「连接断开」(E213)，不再把底层 1006 透传给客户。
+                        val autoReconnectEnabled = currentConnectionConfig?.autoReconnect == true
+                        val isManual = reconnectManager?.isManualDisconnect() == true
+                        val hasInFlight = paymentManager?.hasInFlightTransactions() == true
+                        // SPEC-ESTABLISHED-RECOVERY-001 R4/AC4: when the coordinator owns an episode,
+                        // never spawn the legacy fast-recovery coroutine — it would stack a second
+                        // 10000ms budget and fail in-flight tx with an early E306. The coordinator does
+                        // the single bounded rebuild and clears tx once as E213 on failure.
+                        val canFastRecover = !establishedRecoveryCoordinator.isRecovering() &&
+                            computeCanFastRecover(
+                                autoReconnectEnabled = autoReconnectEnabled,
+                                isManual = isManual,
+                                hasInFlight = hasInFlight,
+                                isFastRecovering = isFastRecovering,
+                                isReconnecting = reconnectManager?.isReconnecting() == true,
+                                hasConnectionConfig = currentConnectionConfig != null
+                            )
+                        if (canFastRecover) {
+                            LogUtil.w(
+                                TAG,
+                                "OPT-R1: in-flight transaction + passive drop (code=$code); attempting single fast recovery"
+                            )
+                            tryFastRecovery(listener)
+                            // 快速恢复在其协程内自行收口（成功维持连接 / 失败报 E213 回落），
+                            // 这里直接返回，避免与 ReconnectManager 形成双重重连。
+                            syncStatusFromKernel()
+                            return
+                        }
+
                         updateConnectionStatus(
                             ConnectionStatus.DISCONNECTED,
                             reason = reason,
@@ -463,9 +877,16 @@ class ConnectionManager(
                         val reconnected = reconnectManager?.onDisconnected(listener) ?: false
 
                         if (!reconnected) {
-                            // Not reconnecting, notify application layer and clean up resources
-                            listener.onDisconnected(reason)
-                            connectionListener?.onDisconnected(reason)
+                            // The primary/global listeners were notified by updateConnectionStatus.
+                            // Only a terminal drop releases queued callers; an active retry owns them.
+                            val pendingListeners = takePendingConnectionListeners()
+                            notifyDistinctConnectionDisconnects(
+                                pendingListeners,
+                                reason,
+                                alreadyNotified = listOfNotNull(listener, connectionListener)
+                            ) { exception ->
+                                LogUtil.e(TAG, "Error notifying pending disconnect listener: ${exception.message}")
+                            }
 
                             // Clean up resources (only when not reconnecting)
                             connectedDeviceId = null
@@ -483,18 +904,166 @@ class ConnectionManager(
                     syncStatusFromKernel()
                 }
             })
+        return session
+    }
+
+    /**
+     * OPT-R1 单次快速恢复的进入条件判定（模式无关）。
+     *
+     * 抽成纯函数以便单测直接断言：原先条件写死 `isLanMode`，只有 LAN 能进快恢；现放开为所有连接
+     * 模式（LAN / Cable 的 USB_VSP·RS232·USB_AOA / App-to-App / Cloud）均可进，由在途交易 + 被动
+     * 断开 + autoReconnect 等运行态条件共同约束，连接模式不再参与判定。
+     *
+     * @return 仅当「autoReconnect 开启 且 非主动断开 且 有在途交易 且 未在快恢中 且 未在常规重连中
+     *         且 有可复用连接配置」全部满足时为 true。
+     */
+    internal fun computeCanFastRecover(
+        autoReconnectEnabled: Boolean,
+        isManual: Boolean,
+        hasInFlight: Boolean,
+        isFastRecovering: Boolean,
+        isReconnecting: Boolean,
+        hasConnectionConfig: Boolean
+    ): Boolean {
+        return autoReconnectEnabled &&
+            !isManual &&
+            hasInFlight &&
+            !isFastRecovering &&
+            !isReconnecting &&
+            hasConnectionConfig
+    }
+
+    /** Final failure for one LAN recovery attempt, including callers queued during reconnect. */
+    private fun notifyLanRecoveryFailure(error: ConnectionError, listener: ConnectionListener) {
+        val reconnectListeners = reconnectManager?.finishFailedReconnect().orEmpty()
+        val pendingListeners = synchronized(pendingConnectionListeners) {
+            pendingConnectionListeners.toList().also { pendingConnectionListeners.clear() }
+        }
+        connectionStatus = ConnectionStatus.ERROR
+        connectionErrorListener?.invoke(error)
+        notifyDistinctConnectionErrors(
+            listOfNotNull(listener, connectionListener) + pendingListeners + reconnectListeners,
+            error
+        ) { exception -> LogUtil.e(TAG, "Error notifying LAN recovery listener: ${exception.message}") }
+    }
+
+    /**
+     * OPT-R1 + OPT-R2: 交易中 LAN 被动断开后的「单次原 IP 快速重连」。
+     *
+     * 行为约定：
+     * - 用上次成功连接的配置（currentConnectionConfig，含原 IP/端口）发起**一次**快速重连，
+     *   不走 mDNS 发现、总预算 [FAST_RECOVERY_BUDGET_MS]。
+     * - 恢复成功：维持连接，不进入 ReconnectManager。在途交易回调由 LocalCallbackManager 的
+     *   交易超时（默认 180s）继续承载，远大于本恢复窗口，故无需额外冻结倒计时。
+     * - 恢复失败/超时：保留已发送交易回调，并向用户上报「连接断开」(E213)。
+     *   **不再把底层 1006 透传给客户**。
+     *
+     * 注意：本方法只负责「单次快速恢复」，不自旋、不与 ReconnectManager 并发。调用方必须在
+     * 调用前确保 isFastRecovering 为 false 且 ReconnectManager 未在重连。
+     */
+    private fun tryFastRecovery(listener: ConnectionListener) {
+        val config = currentConnectionConfig
+        if (config == null) {
+            LogUtil.w(TAG, "OPT-R1: no connection config for fast recovery; report disconnected")
+            fastRecoveryFallback(listener)
+            return
+        }
+        isFastRecovering = true
+        sdkScope.launch {
+            try {
+                LogUtil.d(TAG, "OPT-R1: fast recovery started (budget=${FAST_RECOVERY_BUDGET_MS}ms)")
+                // 发起一次快速重连（复用常规连接入口，原 IP 来自 config）。
+                connectInternal(config, internalReconnectListener)
+
+                // 在预算内轮询内核真实连接状态。
+                val recovered = withTimeoutOrNull(FAST_RECOVERY_BUDGET_MS) {
+                    while (isActive && !isConnected()) {
+                        delay(FAST_RECOVERY_POLL_MS)
+                    }
+                    isConnected()
+                } ?: false
+
+                if (recovered) {
+                    recoveredDataDelivery().invoke()
+                    LogUtil.i(TAG, "OPT-R1: fast recovery SUCCESS; connection restored, keeping in-flight transaction")
+                    // 维持连接，不触发 ReconnectManager；在途交易回调继续等待响应。
+                } else {
+                    LogUtil.w(TAG, "OPT-R1: fast recovery FAILED within budget; retaining submitted callbacks and reporting disconnected (E213)")
+                    // Only unsent queued work is failed; submitted callbacks retain their original deadline.
+                    paymentManager?.failUnsentTransaction(
+                        InnerErrorCode.E306.code,
+                        InnerErrorCode.E306.description
+                    )
+                    fastRecoveryFallback(listener)
+                }
+            } catch (e: Exception) {
+                LogUtil.e(TAG, "OPT-R1: fast recovery exception: ${e.message}")
+                paymentManager?.failUnsentTransaction(
+                    InnerErrorCode.E306.code,
+                    InnerErrorCode.E306.description
+                )
+                fastRecoveryFallback(listener)
+            } finally {
+                isFastRecovering = false
+            }
+        }
+    }
+
+    /**
+     * 快速恢复失败后的回落：向用户上报「连接断开」(E213)、清理资源。不再尝试 ReconnectManager，
+     * 避免双重重连；也不把底层 1006 透传给客户。
+     */
+    private fun fastRecoveryFallback(listener: ConnectionListener) {
+        val deliverOriginal = recoveredDataDelivery()
+        val disconnectReason = "Code: ${InnerErrorCode.E213.code}, Message: ${InnerErrorCode.E213.description}"
+        updateConnectionStatus(
+            ConnectionStatus.DISCONNECTED,
+            reason = disconnectReason,
+            listener = listener
+        )
+        try {
+            listener.onDisconnected(disconnectReason)
+            connectionListener?.onDisconnected(disconnectReason)
+        } catch (e: Exception) {
+            LogUtil.e(TAG, "Error notifying onDisconnected after fast recovery fallback: ${e.message}")
+        }
+        connectedDeviceId = null
+        connectedTaproVersion = null
+        currentConnectionMode = null
+        currentAppToAppMode = null
+        currentConnectionConfig = null
+        syncStatusFromKernel()
+        deliverOriginal()
     }
 
     /**
      * Disconnect from device
      */
-    fun disconnect() {
+    fun disconnect() = disconnect(cancelScanner = true)
+
+    internal fun disconnectReplacedTransport() = disconnect(cancelScanner = false)
+
+    private fun disconnect(cancelScanner: Boolean) {
         LogUtil.d(TAG, "Manual disconnect")
+        val deliverOriginal = recoveredDataDelivery()
+        val old = attempt
+        attempt = null
+        old?.pending?.set(false)
+        old?.timer?.cancel()
+        runCatching { (terminalControl as? NonLanTerminalControl)?.disconnect() }
+        terminalControl = null
+
+        // R9: an explicit disconnect fences any active recovery episode (no later old success/error),
+        // and starts a fresh logical session so a subsequent connect is treated as a first-connect.
+        establishedRecoveryCoordinator.onExplicitDetachOrDisconnect()
+        hasEverEstablishedThisSession = false
+        establishedTerminalIdentity = null
+        advanceSessionIdentity()
 
         // Cancel any in-progress discovery or scan-and-connect
         discoveryJob?.cancel()
         discoveryJob = null
-        QrScanCoordinator.cancelSession()
+        if (cancelScanner) QrScanCoordinator.cancelSession()
 
         // Notify reconnect manager of manual disconnect
         reconnectManager?.disconnect()
@@ -509,7 +1078,7 @@ class ConnectionManager(
         }
 
         updateConnectionStatus(ConnectionStatus.DISCONNECTED, reason = "Manual disconnect")
-        TaplinkServiceKernel.getInstance()?.getCurrentServiceKernel()?.disconnect()
+        serviceKernel()?.getCurrentServiceKernel()?.disconnect()
         connectedDeviceId = null
         connectedTaproVersion = null
         currentConnectionMode = null
@@ -522,6 +1091,7 @@ class ConnectionManager(
         // Sync status after disconnect to ensure consistency
         syncStatusFromKernel()
 
+        deliverOriginal()
         LogUtil.d(TAG, "Connection config will be cleared by ReconnectManager")
     }
 
@@ -533,8 +1103,16 @@ class ConnectionManager(
      * Note: This method performs automatic status synchronization if inconsistency is detected
      */
     fun isConnected(): Boolean {
+        if (hasManagedAttempt && attempt == null && connectionStatus != ConnectionStatus.CONNECTED) return false
+        if (attempt?.let { it.requiresVerification && !it.ready } == true) return false
+        // SPEC-ESTABLISHED-RECOVERY-001 R5/AC5: during recovery the logical projection is
+        // "connecting", so isConnected()==false without rewriting connectionStatus or syncing from
+        // the (ERROR/DISCONNECTED jittering) kernel.
+        if (establishedRecoveryCoordinator.isRecovering()) {
+            return false
+        }
         // First check kernel actual status
-        val kernel = TaplinkServiceKernel.getInstance()?.getCurrentServiceKernel()
+        val kernel = serviceKernel()?.getCurrentServiceKernel()
         val kernelStatus = kernel?.getConnectionStatus()
 
         if (kernelStatus != null) {
@@ -569,6 +1147,8 @@ class ConnectionManager(
      * More granular than [isConnected]: distinguishes CONNECTING, WAIT_CONNECTING,
      * CONNECTED, DISCONNECTED, and ERROR states.
      */
+    internal fun isTerminalRecovering(): Boolean = establishedRecoveryCoordinator.isRecovering() || isFastRecovering
+
     fun getConnectionStatus(): ConnectionStatus = connectionStatus
 
     /**
@@ -588,7 +1168,7 @@ class ConnectionManager(
         if (!isConnected()) {
             return false
         }
-        val serviceKernel = TaplinkServiceKernel.getInstance() ?: return false
+        val serviceKernel = serviceKernel() ?: return false
         return withContext(Dispatchers.IO) {
             serviceKernel.checkLinkAlive(timeoutMs)
         }
@@ -621,13 +1201,31 @@ class ConnectionManager(
         connectedDeviceId = deviceId
         connectedTaproVersion = taproVersion
         reconnectManager?.onConnected(deviceId, taproVersion)
-        LogUtil.d(TAG, "Device info updated: deviceId=$deviceId, taproVersion=$taproVersion")
+        LogUtil.i(TAG, "Device info updated: deviceId=$deviceId, taproVersion=$taproVersion")
+    }
+
+    internal fun requestSessionId(): Long = currentSessionId
+
+    internal fun isCurrentRequestSession(sessionId: Long): Boolean = currentSessionId == sessionId
+
+    private fun advanceSessionIdentity() = synchronized(sessionIdentityLock) {
+        currentSessionId = sessionIdCounter.incrementAndGet()
+    }
+
+    internal fun updateRequestDeviceInfo(sessionId: Long, deviceId: String, taproVersion: String) {
+        synchronized(sessionIdentityLock) {
+            if (currentSessionId == sessionId) updateDeviceInfo(deviceId, taproVersion)
+        }
     }
 
     /**
      * Check if connection is in progress (connecting or reconnecting)
      */
     fun isConnecting(): Boolean {
+        // SPEC-ESTABLISHED-RECOVERY-001 R5/AC5: recovery is a non-terminal "connecting" phase.
+        if (establishedRecoveryCoordinator.isRecovering()) {
+            return true
+        }
         return connectionStatus == ConnectionStatus.CONNECTING ||
                 connectionStatus == ConnectionStatus.WAIT_CONNECTING ||
                 (reconnectManager?.isReconnecting() == true)
@@ -636,7 +1234,7 @@ class ConnectionManager(
     /**
      * Get connected device ID
      */
-    fun getConnectedDeviceId(): String? {
+    override fun getConnectedDeviceId(): String? {
         return connectedDeviceId
     }
 
@@ -674,7 +1272,7 @@ class ConnectionManager(
     /**
      * Get Tapro version
      */
-    fun getTaproVersion(): String? {
+    override fun getTaproVersion(): String? {
         return connectedTaproVersion
     }
 
@@ -691,7 +1289,139 @@ class ConnectionManager(
      */
     fun removeConnectionListener() {
         LogUtil.d(TAG, "Removing connection listener")
+        // R9: the only caller-initiated detach also fences any active recovery episode so no later
+        // old success/error reaches a listener after it is explicitly removed. The coordinator never
+        // removes a listener itself.
+        if (establishedRecoveryCoordinator.isRecovering()) {
+            val deliverOriginal = recoveredDataDelivery()
+            attempt?.pending?.set(false)
+            attempt?.timer?.cancel()
+            attempt = null
+            terminalControl = null
+            establishedRecoveryCoordinator.onExplicitDetachOrDisconnect()
+            connectionStatus = ConnectionStatus.DISCONNECTED
+            serviceKernel()?.getCurrentServiceKernel()?.disconnect()
+            deliverOriginal()
+        }
         this.connectionListener = null
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // SPEC-ESTABLISHED-RECOVERY-001 — internal hooks consumed by EstablishedRecoveryCoordinator.
+    // These are internal to the SDK (manager package) and never exported to the public API.
+    // ---------------------------------------------------------------------------------------------
+
+    /** @return `true` while an established-fault recovery episode is active. */
+    internal fun isEstablishedRecoveryActive(): Boolean = establishedRecoveryCoordinator.isRecovering()
+
+    /** Set the PaymentManager-visible gate so new requests are rejected before send during recovery. */
+    override fun setEstablishedRecoveryActive(active: Boolean) {
+        faultedRequest = if (active) paymentManager?.originalRequest() else null
+        paymentManager?.setEstablishedRecoveryActive(active)
+    }
+
+    /** The original connection config to reuse for the single same-protocol rebuild (read-only). */
+    override fun currentConnectionConfigForRecovery(): ConnectionConfig? = currentConnectionConfig
+
+    /** Transfer queued callers to the recovery episode that now owns their terminal outcome. */
+    override fun recoveryObservers(): List<ConnectionListener> =
+        listOfNotNull(connectionListener, reconnectManager?.getLastConnectionListener()) +
+            takePendingConnectionListeners()
+
+    private fun takePendingConnectionListeners(): List<ConnectionListener> =
+        synchronized(pendingConnectionListeners) {
+            pendingConnectionListeners.toList().also { pendingConnectionListeners.clear() }
+        }
+
+    /** Capture the current terminal identity anchor for later same-terminal validation (R8). */
+    override fun captureCurrentTerminalIdentity():
+        com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity? {
+        establishedTerminalIdentity?.let { return it }
+        return serviceKernel()?.getCurrentServiceKernel()?.captureTerminalIdentity()
+    }
+
+    /** Read-only, non-interactive recovery prerequisite evaluation delegated to the active kernel (R14). */
+    override fun evaluateRecoveryPrerequisite():
+        com.sunmi.tapro.taplink.communication.interfaces.recovery.RecoveryPrereqResult {
+        return serviceKernel()?.getCurrentServiceKernel()?.evaluateRecoveryPrerequisite()
+            ?: com.sunmi.tapro.taplink.communication.interfaces.recovery.RecoveryPrereqResult.Unsupported
+    }
+
+    override fun isUsbDeviceDetached(): Boolean =
+        serviceKernel()?.getCurrentServiceKernel()?.isUsbDeviceDetached() == true
+
+    /**
+     * Retire the pre-fault resources before opening a successor (R7). Drives the current kernel's
+     * disconnect so stale read/write/status/close callbacks cannot pollute the rebuilt link.
+     */
+    override fun retireForRecovery() {
+        LogUtil.d(TAG, "Recovery: retiring old transport before rebuild")
+        serviceKernel()?.getCurrentServiceKernel()?.disconnect()
+    }
+
+    /** Open EXACTLY ONE same-protocol rebuild using the original config with an internal listener (R4). */
+    override fun openRecoveryRebuild(originalConfig: ConnectionConfig?) {
+        LogUtil.d(TAG, "Recovery: opening single same-protocol rebuild")
+        connectInternal(originalConfig, internalReconnectListener)
+    }
+
+    /** @return `true` when the rebuilt transport reports CONNECTED at the kernel level. */
+    override fun isRecoveryTransportReady(): Boolean {
+        val kernel = serviceKernel()?.getCurrentServiceKernel() ?: return false
+        if (attempt?.let { it.requiresVerification && !it.ready } == true) return false
+        if (currentConnectionConfig?.sessionControlEnabled == true && currentConnectionMode != ConnectionMode.LAN.name && terminalControl == null) return false
+        return kernel.getConnectionStatus() == InnerConnectionStatus.CONNECTED
+    }
+
+    /** Validate the rebuilt link points at the original terminal (R8); SUB_SCREEN needs screen init. */
+    override suspend fun validateRecoveredIdentity(
+        expected: com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity
+    ): Boolean {
+        val kernel = serviceKernel()?.getCurrentServiceKernel() ?: return false
+        (terminalControl as? NonLanTerminalControl)?.let { return expected.anchor == it.terminalSn }
+        return kernel.validateRecoveredIdentity(expected)
+    }
+
+    /**
+     * Successful recovery (R10/R15): re-attach the rebuilt kernel's receive route to the SAME
+     * callback/traceId mapping and restore CONNECTED projection WITHOUT replaying or swapping
+     * callbacks. The traceId->callback mapping lives in LocalCallbackManager and is not cleared, so
+     * only the data receiver needs re-wiring to the new kernel.
+     */
+    override fun onRecoverySuccess() {
+        registerDataReceiver()
+        setupKernelStatusListener()
+        connectionStatus = ConnectionStatus.CONNECTED
+        syncStatusFromKernel()
+    }
+
+    /**
+     * R10/D12: failed recovery releases transport state and unsent work only. Submitted callbacks,
+     * original deadlines and terminal dedup remain available for the original result.
+     */
+    override fun onRecoveryFailureCleanup(reason: String) {
+        // Retained results may still complete their request, but cannot update a later connection.
+        attempt?.timer?.cancel()
+        attempt = null
+        terminalControl = null
+        hasEverEstablishedThisSession = false
+        advanceSessionIdentity()
+        clearServiceAddressChangeListener()
+        // An mDNS handoff can have entered the legacy reconnect manager before this recovery
+        // settled. Release its state and transfer its waiters to the still-live episode so the
+        // coordinator delivers one deduplicated E213, before a later connect starts fresh.
+        reconnectManager?.finishFailedReconnect()?.forEach { listener ->
+            establishedRecoveryCoordinator.joinIfRecovering(listener)
+        }
+        paymentManager?.onTransportDisconnected()
+        connectionStatus = ConnectionStatus.DISCONNECTED
+        connectedDeviceId = null
+        connectedTaproVersion = null
+        currentConnectionMode = null
+        currentAppToAppMode = null
+        currentConnectionConfig = null
+        establishedTerminalIdentity = null
+        serviceKernel()?.getCurrentServiceKernel()?.disconnect()
     }
 
     /**
@@ -714,18 +1444,62 @@ class ConnectionManager(
     /**
      * Register data receiver for receiving responses
      */
+    override fun recoveredDataDelivery(): () -> Unit {
+        val resumed = attempt?.takeIf { it.resuming } ?: return {}
+        return {
+            synchronized(resumed) {
+                resumed.deliveryReleased = true
+                val frames = resumed.recoveredFrames.toList()
+                resumed.recoveredFrames.clear()
+                dispatchRecoveredResult { frames.forEach { dataReceiver?.invoke(it) } }
+            }
+        }
+    }
+
+    /** Terminal information is a routing hint for waiting only. CONNECT still verifies the signed SN. */
+    private suspend fun probeSwitchIdentity(owner: Attempt, kernel: IServiceKernel,
+        mode: String): String? {
+        val request = PaymentRequest(action = "GET_TERMINAL_INFO")
+        val frame = ProtocolRequestBuilder.convertToBasicRequest(
+            request, config.version, config.appId, config.secretKey, connectionMode = mode, requestTimeoutMillis = 10_000L)
+        val result = CompletableDeferred<String?>()
+        fun receive(raw: String) {
+            val envelope = runCatching { JSONObject(raw) }.getOrNull() ?: return
+            if (envelope.optString("traceId") != frame.traceId) return
+            val data = runCatching { JSONObject(envelope.optString("bizData")) }.getOrNull()
+            result.complete(data?.optJSONObject("terminal")?.optString("sn")?.takeIf { it.isNotBlank() })
+        }
+        kernel.registerDataReceiver { bytes -> if (attempt === owner && bytes != null) receive(bytes.toString(Charsets.UTF_8)) }
+        val bytes = TaplinkJsonBridge.toJsonString(frame).toByteArray(Charsets.UTF_8)
+        kernel.sendData(frame.traceId, bytes, object : InnerCallback {
+            override fun onResponse(responseData: String) = receive(responseData)
+            override fun onError(code: String, msg: String) { result.complete(null) }
+        })
+        return withTimeoutOrNull(10_000L) { result.await() }
+    }
+
     private fun registerDataReceiver() {
-        TaplinkServiceKernel.getInstance()?.getCurrentServiceKernel()?.registerDataReceiver { data ->
+        val owner = attempt
+        serviceKernel()?.getCurrentServiceKernel()?.registerDataReceiver receive@{ data ->
             try {
                 if (data != null && data.isNotEmpty()) {
                     val responseJson = String(data, Charsets.UTF_8)
-                    LogUtil.d(TAG, "Received data: $responseJson")
+                    if (owner?.player?.receive(responseJson) == true || owner?.control?.receive(responseJson) == true) return@receive
 
-                    // Forward to PaymentManager for processing (INIT and transaction responses)
-                    dataReceiver?.invoke(data)
+                    // Frames from an unverified rebuild must never resolve an original payment.
+                    if (owner != null && (owner.requiresVerification || owner.resuming) && !owner.ready &&
+                        !(owner.resuming && owner.identityVerified)) return@receive
+                    if (owner?.resuming == true) {
+                        synchronized(owner) {
+                            if (owner.deliveryReleased) dispatchRecoveredResult { dataReceiver?.invoke(data) }
+                            else owner.recoveredFrames.addLast(data)
+                        }
+                    } else {
+                        dataReceiver?.invoke(data)
+                    }
                 }
             } catch (e: Exception) {
-                LogUtil.e(TAG, "Failed to process received data: ${e.message}")
+                LogUtil.e(TAG, "Failed to process received data: ${e.javaClass.simpleName}")
             }
         }
     }
@@ -741,15 +1515,38 @@ class ConnectionManager(
         reason: String? = null,
         listener: ConnectionListener? = null
     ) {
+        // SPEC-ESTABLISHED-RECOVERY-001 R5/R6: while a recovery episode is active the rebuild's own
+        // status transitions must neither flip the public projection to a terminal state nor surface
+        // callbacks to public observers — the coordinator owns the single terminal outcome and the
+        // final projection (via onRecoverySuccess/onRecoveryFailureCleanup). Record established state
+        // only; do not mutate connectionStatus or notify here.
+        if (establishedRecoveryCoordinator.isRecovering()) {
+            if (newStatus == ConnectionStatus.CONNECTED) {
+                hasEverEstablishedThisSession = true
+            }
+            return
+        }
+
         if (connectionStatus != newStatus) {
             val oldStatus = connectionStatus
             connectionStatus = newStatus
 
-            LogUtil.d(TAG, "Connection status changed: $oldStatus -> $newStatus")
+            LogUtil.i(
+                TAG,
+                "Connection status changed: $oldStatus -> $newStatus" +
+                    (reason?.let { ", reason=$it" } ?: "") + (errorCode?.let { ", errorCode=${it.code}" } ?: "")
+            )
         }
 
         when (connectionStatus) {
             ConnectionStatus.CONNECTED -> {
+                // R3: this logical session has now been established; established faults become
+                // eligible for the one-shot recovery. R8: capture the terminal identity anchor.
+                hasEverEstablishedThisSession = true
+                establishedTerminalIdentity =
+                    (terminalControl as? NonLanTerminalControl)?.let { TerminalIdentity(it.terminalSn) }
+                        ?: serviceKernel()?.getCurrentServiceKernel()?.captureTerminalIdentity()
+
                 // Notify connection status listener (for PaymentManager to process pending transaction)
                 connectionStatusListener?.invoke()
 
@@ -793,7 +1590,7 @@ class ConnectionManager(
                     // Notify connection error listener (for PaymentManager to handle pending transaction)
                     connectionErrorListener?.invoke(it)
                     listener?.onError(it)
-                    connectionListener?.onError(it)
+                    connectionListener?.takeUnless { registered -> registered === listener }?.onError(it)
 
                     // Notify all pending connection listeners
                     notifyPendingConnectionListenersError(it)
@@ -805,12 +1602,15 @@ class ConnectionManager(
                 // skipped the listener, leaving INIT flags stale after link drop / mode switch.
                 connectionDisconnectedListener?.invoke()
                 val disconnectionReason = reason ?: "Disconnected"
-                listener?.onDisconnected(disconnectionReason)
-                connectionListener?.onDisconnected(disconnectionReason)
+                notifyDistinctConnectionDisconnects(
+                    listOfNotNull(listener, connectionListener), disconnectionReason
+                ) { exception ->
+                    LogUtil.e(TAG, "Error notifying disconnect listener: ${exception.message}")
+                }
             }
 
             else -> {
-                LogUtil.i(TAG, "do not need callback")
+                // CONNECTING / WAIT_CONNECTING 不回调监听器；状态流转已在上方记录
             }
         }
     }
@@ -828,8 +1628,9 @@ class ConnectionManager(
         }
 
         LogUtil.d(TAG, "Notifying ${pendingConnectionListeners.size} pending connection listeners of connection success")
-        val listeners = pendingConnectionListeners.toList()
-        pendingConnectionListeners.clear()
+        val listeners = synchronized(pendingConnectionListeners) {
+            pendingConnectionListeners.toList().also { pendingConnectionListeners.clear() }
+        }
 
         listeners.forEach { listener ->
             try {
@@ -853,8 +1654,9 @@ class ConnectionManager(
         }
 
         LogUtil.d(TAG, "Notifying ${pendingConnectionListeners.size} pending connection listeners of connection error")
-        val listeners = pendingConnectionListeners.toList()
-        pendingConnectionListeners.clear()
+        val listeners = synchronized(pendingConnectionListeners) {
+            pendingConnectionListeners.toList().also { pendingConnectionListeners.clear() }
+        }
 
         listeners.forEach { listener ->
             try {
@@ -1128,7 +1930,7 @@ class ConnectionManager(
         // canonical parse so this same-device check stays in lockstep with the discovery binding,
         // and avoid false positives from a serial that merely appears as a substring elsewhere.
         val serialSegmentMatch =
-            LanClientKernel.parseServiceSerial(newServiceName) == targetDeviceId
+            LanTerminalControl.serialFromServiceName(newServiceName) == targetDeviceId
         if (serialSegmentMatch) {
             return DeviceMatchResult(
                 matchType = DeviceMatchType.SAME_DEVICE,
@@ -1220,8 +2022,8 @@ class ConnectionManager(
      */
     private fun resolveBoundLanSerial(): String? {
         return try {
-            val kernel = TaplinkServiceKernel.getInstance()?.getCurrentServiceKernel()
-            (kernel as? LanClientKernel)?.getTargetServiceSerial()
+            val kernel = serviceKernel()?.getCurrentServiceKernel()
+            LanTerminalControl.targetSerial(kernel)
         } catch (e: Exception) {
             LogUtil.w(TAG, "Failed to resolve bound LAN serial: ${e.message}")
             null
@@ -1274,15 +2076,22 @@ class ConnectionManager(
 
         if (isSameAddress) {
             val actualStatus = getActualConnectionStatus()
-            return if (actualStatus in listOf(ConnectionStatus.DISCONNECTED, ConnectionStatus.ERROR)) {
+            // Only a genuinely established, live link (kernel CONNECTED, i.e. WebSocket actually
+            // connected) may short-circuit as "already connected, no reconnection needed". Any
+            // transitional state (CONNECTING / WAIT_CONNECTING) is NOT proof of a live link: after a
+            // peer-side network drop the kernel can retain a stale CONNECTING while the old socket is
+            // already dead. In that case the discovered same-address target is a valid recovery
+            // handoff and we MUST reconnect. Treating stale CONNECTING as "connected" is exactly the
+            // misjudgement that let a drop-and-reconnect be mislabelled as a fatal recovery failure.
+            return if (actualStatus == ConnectionStatus.CONNECTED) {
                 ReconnectionDecision(
-                    shouldReconnect = true,
-                    reason = "Same address but currently disconnected, reconnection needed"
+                    shouldReconnect = false,
+                    reason = "Same address and link is genuinely established (status: $actualStatus), no reconnection needed"
                 )
             } else {
                 ReconnectionDecision(
-                    shouldReconnect = false,
-                    reason = "Same address and already connected (status: $actualStatus), no reconnection needed"
+                    shouldReconnect = true,
+                    reason = "Same address but link not established (status: $actualStatus), reconnection needed"
                 )
             }
         }
@@ -1299,8 +2108,12 @@ class ConnectionManager(
     private fun analyzeConnectionState(newHost: String, newPort: Int): ReconnectionDecision {
         val actualStatus = getActualConnectionStatus()
 
-        // If already connected, check if connected to same address
-        if (actualStatus !in listOf(ConnectionStatus.DISCONNECTED, ConnectionStatus.ERROR)) {
+        // Keep this second guard aligned with analyzeAddressChange: only a genuinely established link
+        // (kernel CONNECTED) to the same address may short-circuit as "no reconnection needed" to
+        // avoid thrashing a live connection. A transitional CONNECTING / WAIT_CONNECTING is a stale
+        // residue, not a live link, so it must fall through to reconnect — otherwise a drop-and-
+        // reconnect to the same address would be wrongly suppressed here.
+        if (actualStatus == ConnectionStatus.CONNECTED) {
             val currentConfig = reconnectManager?.getLastConnectionConfig()
             if (currentConfig != null &&
                 currentConfig.host == newHost &&
@@ -1330,33 +2143,16 @@ class ConnectionManager(
             return
         }
         try {
-            val kernel = TaplinkServiceKernel.getInstance()?.getCurrentServiceKernel()
-            if (kernel is LanClientKernel) {
-                if (kernel.getServiceAddressChangeListener() != null) {
-                    LogUtil.d(TAG, "exists address change listener for LanClientKernel")
-                    return
+            val sessionId = currentSessionId
+            LanTerminalControl.observeAddress(serviceKernel()?.getCurrentServiceKernel()) { name, host, port, oldHost, oldPort ->
+                // Established recovery owns its single rebuild. A retained mDNS callback from a
+                // retired session must also stay inert after cleanup or a new explicit connect.
+                if (sessionId != currentSessionId || establishedRecoveryCoordinator.isRecovering()) {
+                    LogUtil.d(TAG, "Ignoring LAN address change from a retired session or during established recovery")
+                    false
+                } else {
+                    handleServiceAddressChanged(name, host, port, oldHost, oldPort)
                 }
-                LogUtil.d(TAG, "Setting up service address change listener for LanClientKernel")
-
-                kernel.setServiceAddressChangeListener(object : LanClientKernel.ServiceAddressChangeListener {
-                    override fun onServiceAddressChanged(
-                        serviceName: String,
-                        newHost: String,
-                        newPort: Int,
-                        oldHost: String,
-                        oldPort: Int
-                    ): Boolean {
-                        // Directly call unified service address change handler
-                        return this@ConnectionManager.handleServiceAddressChanged(
-                            serviceName,
-                            newHost,
-                            newPort,
-                            oldHost,
-                            oldPort
-                        )
-                    }
-                })
-                LogUtil.d(TAG, "Service address change listener set successfully")
             }
         } catch (e: Exception) {
             LogUtil.e(TAG, "Failed to setup service address change listener: ${e.message}")
@@ -1370,12 +2166,7 @@ class ConnectionManager(
      */
     private fun clearServiceAddressChangeListener() {
         try {
-            val kernel = TaplinkServiceKernel.getInstance()?.getCurrentServiceKernel()
-            if (kernel is LanClientKernel) {
-                LogUtil.d(TAG, "Clearing service address change listener for LanClientKernel")
-                kernel.setServiceAddressChangeListener(null)
-                LogUtil.d(TAG, "Service address change listener cleared successfully")
-            }
+            LanTerminalControl.clearAddressObserver(serviceKernel()?.getCurrentServiceKernel())
         } catch (e: Exception) {
             LogUtil.e(TAG, "Failed to clear service address change listener: ${e.message}")
         }
@@ -1397,9 +2188,15 @@ class ConnectionManager(
                     .setHost(newHost)
                     .setPort(newPort)
 
-            val reconnectListener =
-                connectionListener ?: reconnectManager?.getLastConnectionListener()
-                    ?: internalReconnectListener
+            // A handshake handoff continues the original connect call. Keep its listener
+            // as the primary callback; the persistent observer is notified separately.
+            val reconnectListener = if (connectionStatus == ConnectionStatus.CONNECTING ||
+                connectionStatus == ConnectionStatus.WAIT_CONNECTING
+            ) {
+                reconnectManager?.getLastConnectionListener() ?: connectionListener ?: internalReconnectListener
+            } else {
+                connectionListener ?: reconnectManager?.getLastConnectionListener() ?: internalReconnectListener
+            }
             LogUtil.d(
                 TAG,
                 "Executing reconnection to $newHost:$newPort, listener=$reconnectListener"
@@ -1420,15 +2217,55 @@ class ConnectionManager(
      * Note: This should be called after kernel is created (during connection process)
      * Called in onWaitingConnect() which is always called before onConnected()
      */
-    private fun setupKernelStatusListener() {
-        val kernel = TaplinkServiceKernel.getInstance()?.getCurrentServiceKernel()
+    private fun setupKernelStatusListener(deferLanHandshakeFailure: Boolean = false) {
+        val kernel = serviceKernel()?.getCurrentServiceKernel()
         if (kernel == null) {
             LogUtil.d(TAG, "Cannot setup kernel status listener: kernel not available yet")
             return
         }
 
+        val owner = attempt
         kernel.setStatusChangeListener { kernelStatus ->
+            if (owner !== attempt || (owner?.requiresVerification == true && !owner.ready)) return@setStatusChangeListener
+            if (serviceKernel()?.getCurrentServiceKernel() !== kernel) {
+                return@setStatusChangeListener
+            }
+            if (LanTerminalControl.revoked(kernel) != null) {
+                // Ownership revocation is delivered authoritatively via onDisconnected with 213 + TAKEN_OVER.
+                return@setStatusChangeListener
+            }
             val newStatus = convertToConnectionStatus(kernelStatus)
+
+            // SPEC-ESTABLISHED-RECOVERY-001 R5/R6: an established link dropping to DISCONNECTED/ERROR
+            // via the kernel status listener is an established fault — claim the recovery epoch
+            // synchronously BEFORE any field mutation or public notification. On an established fault
+            // the claim returns true; the coordinator then owns the single terminal outcome and this
+            // listener invocation must do nothing further (status projection stays non-terminal).
+            val kernelDroppedToInactive = newStatus == ConnectionStatus.DISCONNECTED ||
+                newStatus == ConnectionStatus.ERROR
+            val sdkWasActive = connectionStatus == ConnectionStatus.CONNECTED ||
+                connectionStatus == ConnectionStatus.CONNECTING ||
+                connectionStatus == ConnectionStatus.WAIT_CONNECTING
+            if (kernelDroppedToInactive && sdkWasActive &&
+                !establishedRecoveryCoordinator.isRecovering() &&
+                reconnectManager?.isReconnecting() != true &&
+                !isFastRecovering
+            ) {
+                if (establishedRecoveryCoordinator.interceptIfEstablishedFault(
+                        TransportFaultEvent(
+                            sessionId = currentSessionId,
+                            epoch = establishedRecoveryCoordinator.currentEpoch(),
+                            code = "1006",
+                            msg = "Kernel status changed to $kernelStatus",
+                            established = hasEverEstablishedThisSession,
+                            usbDeviceDetached = kernel.isUsbDeviceDetached()
+                        )
+                    )
+                ) {
+                    return@setStatusChangeListener
+                }
+            }
+
             if (connectionStatus != newStatus) {
                 val previousStatus = connectionStatus
                 LogUtil.d(
@@ -1441,8 +2278,15 @@ class ConnectionManager(
                 // connected/connecting — otherwise that drop is only reflected in the internal
                 // status field and the integrator (e.g. Demo ConnectionManager) stays stuck in
                 // CONNECTING until the next connect()'s validateStatusConsistency reconciles it.
-                synchronized(this) {
-                    connectionStatus = newStatus
+                // SPEC-ESTABLISHED-RECOVERY-001 R5/AC5: during recovery keep the logical projection
+                // non-terminal (isConnecting=true/isConnected=false). The self-healing guard below
+                // only controls whether we SURFACE onDisconnected; it does not protect the status
+                // FIELD. So we must not overwrite connectionStatus to DISCONNECTED/ERROR mid-recovery
+                // — kernel ERROR->DISCONNECTED jitter must not flip the projection.
+                if (!establishedRecoveryCoordinator.isRecovering()) {
+                    synchronized(this) {
+                        connectionStatus = newStatus
+                    }
                 }
 
                 val droppedToInactive = newStatus == ConnectionStatus.DISCONNECTED ||
@@ -1453,9 +2297,23 @@ class ConnectionManager(
                 // Suppress during self-healing reconnect so a transient VSP/sub-screen kernel
                 // bounce (which surfaces as RECONNECTING -> CONNECTING, not DISCONNECTED) or an
                 // in-progress reconnect never raises a spurious onDisconnected to the integrator.
-                val isSelfHealing = reconnectManager?.isReconnecting() == true
+                // OPT-R1: the single in-transaction fast-recovery window (isFastRecovering) is
+                // also self-healing — its mid-recovery kernel DISCONNECTED is transient and must
+                // not surface a false onDisconnected nor clear the processed-terminal-event set.
+                // SPEC-ESTABLISHED-RECOVERY-001 R5/R6: an active established-recovery episode is also
+                // self-healing — its mid-recovery kernel DISCONNECTED/ERROR must not surface a false
+                // onDisconnected nor invoke connectionDisconnectedListener (which would clear the
+                // processed-terminal-event dedup set).
+                val isSelfHealing = reconnectManager?.isReconnecting() == true ||
+                    isFastRecovering ||
+                    establishedRecoveryCoordinator.isRecovering()
 
-                if (droppedToInactive && wasActive && !isSelfHealing) {
+                // A recovering LAN handshake has one terminal owner: ConnectionCallback.
+                // Kernel ERROR is also set by the final failure path; do not synthesize a
+                // second onDisconnected before that path delivers onError.
+                val handshakeFailureOwnedByCallback = deferLanHandshakeFailure &&
+                    previousStatus in listOf(ConnectionStatus.CONNECTING, ConnectionStatus.WAIT_CONNECTING)
+                if (droppedToInactive && wasActive && !isSelfHealing && !handshakeFailureOwnedByCallback) {
                     val reason = "Kernel status changed to $kernelStatus"
                     LogUtil.w(
                         TAG,
@@ -1506,7 +2364,7 @@ class ConnectionManager(
      * Priority: Kernel status > ConnectionManager cached status
      */
     private fun getActualConnectionStatus(): ConnectionStatus {
-        val kernel = TaplinkServiceKernel.getInstance()?.getCurrentServiceKernel()
+        val kernel = serviceKernel()?.getCurrentServiceKernel()
         val kernelStatus = kernel?.getConnectionStatus()
 
         return if (kernelStatus != null) {
@@ -1531,7 +2389,8 @@ class ConnectionManager(
      * - In this case, we should trust ConnectionManager's ERROR state and disconnect kernel
      */
     private fun syncStatusFromKernel() {
-        val kernel = TaplinkServiceKernel.getInstance()?.getCurrentServiceKernel()
+        if (attempt?.let { it.requiresVerification && !it.ready } == true) return
+        val kernel = serviceKernel()?.getCurrentServiceKernel()
         val kernelStatus = kernel?.getConnectionStatus()
 
         if (kernelStatus != null) {
@@ -1596,7 +2455,7 @@ class ConnectionManager(
      * @return Boolean true if status is consistent, false if inconsistency was detected and fixed
      */
     private fun validateStatusConsistency(): Boolean {
-        val kernel = TaplinkServiceKernel.getInstance()?.getCurrentServiceKernel()
+        val kernel = serviceKernel()?.getCurrentServiceKernel()
         val kernelStatus = kernel?.getConnectionStatus()
 
         if (kernelStatus == null) {
@@ -1650,6 +2509,7 @@ class ConnectionManager(
     // ==================== Auto-Discover & Scan-and-Connect ====================
 
     companion object {
+        private val physicalGeneration = AtomicLong()
         private const val NSD_SERVICE_TYPE = "_taplink._tcp"
         private const val DISCOVERY_TIMEOUT_MS = 15_000L
 
@@ -1670,6 +2530,11 @@ class ConnectionManager(
         // Keys used by Tapro in extraInfoMap (returned via getExtraInfos in APP_TO_APP mode)
         private const val EXTRA_KEY_TAPRO_VERSION = "taproVersion"
         private const val EXTRA_KEY_DEVICE_ID = "deviceId"
+
+        // OPT-R1: 交易中单次快速恢复的总预算与轮询间隔（毫秒）。
+        // 预算取 10s（含握手），远小于交易回调超时（默认 180s），确保恢复窗口不与交易超时冲突。
+        private const val FAST_RECOVERY_BUDGET_MS = EstablishedRecoveryCoordinator.RECOVERY_BUDGET_MS
+        private const val FAST_RECOVERY_POLL_MS = 200L
     }
 
     /**
@@ -1757,7 +2622,9 @@ class ConnectionManager(
      *
      * Call disconnect() to cancel an in-progress discovery.
      */
-    fun autoDiscoverAndConnect(listener: ConnectionListener) {
+    fun autoDiscoverAndConnect(listener: ConnectionListener) = autoDiscoverAndConnect(listener, ::connect)
+
+    internal fun autoDiscoverAndConnect(listener: ConnectionListener, connectCandidate: (ConnectionConfig, ConnectionListener) -> Unit) {
         LogUtil.d(TAG, "autoDiscoverAndConnect called")
 
         // Check if another operation is in progress
@@ -1831,7 +2698,7 @@ class ConnectionManager(
 
                         // Reset status so connect() doesn't reject
                         connectionStatus = ConnectionStatus.DISCONNECTED
-                        connect(config, proxy)
+                        connectCandidate(config, proxy)
                     }
 
                     if (success) {
@@ -1871,7 +2738,9 @@ class ConnectionManager(
      *
      * Call disconnect() to cancel an in-progress scan session.
      */
-    fun scanAndConnect(listener: ConnectionListener) {
+    fun scanAndConnect(listener: ConnectionListener) = scanAndConnect(listener, ::connect)
+
+    internal fun scanAndConnect(listener: ConnectionListener, connectCandidate: (ConnectionConfig, ConnectionListener) -> Unit) {
         LogUtil.d(TAG, "scanAndConnect called")
 
         // Check if another operation is in progress
@@ -1891,7 +2760,7 @@ class ConnectionManager(
             context = context,
             listener = listener,
             connectAction = { config, proxyListener ->
-                connect(config, proxyListener)
+                connectCandidate(config, proxyListener)
             }
         )
 

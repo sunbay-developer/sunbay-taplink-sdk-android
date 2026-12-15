@@ -30,7 +30,7 @@ import com.sunmi.tapro.taplink.sdk.model.common.StaffInfo
  * @author Tapro Team
  * @since 2025-01-XX
  */
-data class RefundRequest(
+class RefundRequest(
     val transactionRequestId: String,
     val amount: AmountInfo,
     val description: String? = null,
@@ -56,6 +56,83 @@ data class RefundRequest(
      */
     val signatureConfig: SignatureConfig? = null
 ) : BaseTransactionRequest() {
+
+    /** Copies business fields while retaining this request's local destination. */
+    fun copy(
+        transactionRequestId: String = this.transactionRequestId,
+        amount: AmountInfo = this.amount,
+        description: String? = this.description,
+        originalTransactionId: String? = this.originalTransactionId,
+        originalTransactionRequestId: String? = this.originalTransactionRequestId,
+        referenceOrderId: String? = this.referenceOrderId,
+        paymentMethod: PaymentMethodInfo? = this.paymentMethod,
+        cardNetworkType: CardNetworkType? = this.cardNetworkType,
+        attach: String? = this.attach,
+        notifyUrl: String? = this.notifyUrl,
+        requestTimeout: Long? = this.requestTimeout,
+        staffInfo: StaffInfo? = this.staffInfo,
+        printReceipt: PrintReceipt? = this.printReceipt,
+        signatureConfig: SignatureConfig? = this.signatureConfig
+    ): RefundRequest = copyRouteTo(RefundRequest(
+        transactionRequestId, amount, description, originalTransactionId, originalTransactionRequestId, referenceOrderId, paymentMethod, cardNetworkType, attach, notifyUrl, requestTimeout, staffInfo, printReceipt, signatureConfig
+    ))
+
+    // Preserve the published value and destructuring operations.
+    operator fun component1(): String = transactionRequestId
+    operator fun component2(): AmountInfo = amount
+    operator fun component3(): String? = description
+    operator fun component4(): String? = originalTransactionId
+    operator fun component5(): String? = originalTransactionRequestId
+    operator fun component6(): String? = referenceOrderId
+    operator fun component7(): PaymentMethodInfo? = paymentMethod
+    operator fun component8(): CardNetworkType? = cardNetworkType
+    operator fun component9(): String? = attach
+    operator fun component10(): String? = notifyUrl
+    operator fun component11(): Long? = requestTimeout
+    operator fun component12(): StaffInfo? = staffInfo
+    operator fun component13(): PrintReceipt? = printReceipt
+    operator fun component14(): SignatureConfig? = signatureConfig
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is RefundRequest) return false
+        return transactionRequestId == other.transactionRequestId &&
+            amount == other.amount &&
+            description == other.description &&
+            originalTransactionId == other.originalTransactionId &&
+            originalTransactionRequestId == other.originalTransactionRequestId &&
+            referenceOrderId == other.referenceOrderId &&
+            paymentMethod == other.paymentMethod &&
+            cardNetworkType == other.cardNetworkType &&
+            attach == other.attach &&
+            notifyUrl == other.notifyUrl &&
+            requestTimeout == other.requestTimeout &&
+            staffInfo == other.staffInfo &&
+            printReceipt == other.printReceipt &&
+            signatureConfig == other.signatureConfig
+    }
+
+    override fun hashCode(): Int {
+        var result = transactionRequestId.hashCode()
+        result = 31 * result + amount.hashCode()
+        result = 31 * result + (description?.hashCode() ?: 0)
+        result = 31 * result + (originalTransactionId?.hashCode() ?: 0)
+        result = 31 * result + (originalTransactionRequestId?.hashCode() ?: 0)
+        result = 31 * result + (referenceOrderId?.hashCode() ?: 0)
+        result = 31 * result + (paymentMethod?.hashCode() ?: 0)
+        result = 31 * result + (cardNetworkType?.hashCode() ?: 0)
+        result = 31 * result + (attach?.hashCode() ?: 0)
+        result = 31 * result + (notifyUrl?.hashCode() ?: 0)
+        result = 31 * result + (requestTimeout?.hashCode() ?: 0)
+        result = 31 * result + (staffInfo?.hashCode() ?: 0)
+        result = 31 * result + (printReceipt?.hashCode() ?: 0)
+        result = 31 * result + (signatureConfig?.hashCode() ?: 0)
+        return result
+    }
+
+    override fun toString(): String =
+        "RefundRequest(transactionRequestId=$transactionRequestId, amount=$amount, description=$description, originalTransactionId=$originalTransactionId, originalTransactionRequestId=$originalTransactionRequestId, referenceOrderId=$referenceOrderId, paymentMethod=$paymentMethod, cardNetworkType=$cardNetworkType, attach=$attach, notifyUrl=$notifyUrl, requestTimeout=$requestTimeout, staffInfo=$staffInfo, printReceipt=$printReceipt, signatureConfig=$signatureConfig)"
+
 
     init {
         require(isReferencedRefund() || isNonReferencedRefund()) {
@@ -122,6 +199,10 @@ data class RefundRequest(
      * Referenced Refund Builder
      */
     class ReferencedBuilder {
+        private var terminalSn: String? = null
+        /** Select a terminal; null uses the last successfully connected terminal. */
+        internal fun setTerminalSn(value: String?): ReferencedBuilder = apply { terminalSn = value }
+
         private var transactionRequestId: String? = null
         private var amount: AmountInfo? = null
         private var description: String? = null
@@ -208,6 +289,7 @@ data class RefundRequest(
                 throw TransactionRequestValidationException(validationResult.errors)
             }
 
+            request.bindTerminalSn(terminalSn)
             return request
         }
     }
@@ -216,6 +298,10 @@ data class RefundRequest(
      * Non-referenced Refund Builder
      */
     class NonReferencedBuilder {
+        private var terminalSn: String? = null
+        /** Select a terminal; null uses the last successfully connected terminal. */
+        internal fun setTerminalSn(value: String?): NonReferencedBuilder = apply { terminalSn = value }
+
         private var transactionRequestId: String? = null
         private var amount: AmountInfo? = null
         private var description: String? = null
@@ -310,6 +396,7 @@ data class RefundRequest(
                 throw TransactionRequestValidationException(validationResult.errors)
             }
 
+            request.bindTerminalSn(terminalSn)
             return request
         }
     }

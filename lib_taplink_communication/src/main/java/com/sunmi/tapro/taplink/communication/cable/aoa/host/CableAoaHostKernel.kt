@@ -18,6 +18,8 @@ import com.sunmi.tapro.taplink.communication.enums.InnerErrorCode
 import com.sunmi.tapro.taplink.communication.interfaces.AsyncServiceKernel
 import com.sunmi.tapro.taplink.communication.interfaces.ConnectionCallback
 import com.sunmi.tapro.taplink.communication.interfaces.InnerCallback
+import com.sunmi.tapro.taplink.communication.interfaces.recovery.UsbRecoveryPrerequisites
+import com.sunmi.tapro.taplink.communication.interfaces.recovery.UsbDisconnectEvidence
 import com.sunmi.tapro.taplink.communication.protocol.HexFrameBuffer
 import com.sunmi.tapro.taplink.communication.protocol.ProtocolParseResult
 import com.sunmi.tapro.taplink.communication.protocol.UsbStandardProtocol
@@ -29,7 +31,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
@@ -145,6 +149,15 @@ class CableAoaHostKernel(
 
     @Volatile
     private var currentDevice: UsbDevice? = null
+
+    // Retained independently of open resources: detach cleanup precedes coordinator evaluation.
+    @Volatile
+    private var connectedUsbDevice: UsbDevice? = null
+    private val usbDisconnectEvidence = UsbDisconnectEvidence()
+
+    override fun isUsbDeviceDetached(): Boolean = usbDisconnectEvidence.isDetached(usbManager, connectedUsbDevice)
+    @Volatile
+    private var connectedUsbSerial: String? = null
 
     @Volatile
     private var connection: UsbDeviceConnection? = null
@@ -265,6 +278,15 @@ class CableAoaHostKernel(
     /**
      * Disconnect (single disconnect entry point)
      */
+    override fun disconnect() {
+        if (currentInnerConnectionStatus == InnerConnectionStatus.DISCONNECTED) return
+        val faultedCallback = currentConnectionCallback
+        // The parent's callback/receiver cleanup must complete before its inactive notification
+        // can launch recovery. Never read a successor's callback after that notification.
+        super.disconnect()
+        faultedCallback?.onDisconnected(InnerErrorCode.E212.code, "Device disconnected")
+    }
+
     override fun performDisconnect() {
         LogUtil.i(TAG, "=== Disconnect requested, current state: $state ===")
 
@@ -292,22 +314,25 @@ class CableAoaHostKernel(
 
         synchronized(stateLock) {
             state = ConnectionState.IDLE
-            updateStatus(InnerConnectionStatus.DISCONNECTED)
         }
 
-        // Notify application layer of disconnection
-        notifyConnectionDisconnected(
-            InnerErrorCode.E212.code,
-            "Device disconnected"
-        )
+        // AsyncServiceKernel publishes DISCONNECTED after completing common-resource cleanup;
+        // disconnect() above then notifies the captured callback from this retired connection.
 
         LogUtil.i(TAG, "=== Disconnect completed ===")
     }
 
     private fun scheduleKernelDisconnect(reason: String) {
+        scheduleKernelDisconnect(reason, connection)
+    }
+
+    private fun scheduleKernelDisconnect(reason: String, faultedConnection: UsbDeviceConnection?) {
+        val faultedCallback = currentConnectionCallback
         LogUtil.w(TAG, "Scheduling kernel disconnect: $reason")
         deferredDisconnectScope.launch {
-            disconnect()
+            if (connection === faultedConnection && currentConnectionCallback === faultedCallback) {
+                disconnect()
+            }
         }
     }
 
@@ -362,7 +387,7 @@ class CableAoaHostKernel(
                 )
                 callback?.onError(InnerErrorCode.E304.code, "Bulk transfer failed")
                 // Tapro app disconnect often leaves the USB device visible; receive loop only sees IN timeouts.
-                scheduleKernelDisconnect("AOA bulk OUT failure")
+                scheduleKernelDisconnect("AOA bulk OUT failure", conn)
             } else {
                 LogUtil.d(TAG, "✅ Data sent successfully: $result bytes")
             }
@@ -423,19 +448,20 @@ class CableAoaHostKernel(
         val deadline = System.currentTimeMillis() + AOA_CONNECT_TOTAL_DEADLINE_MS
         var lastTransient: String? = null
 
-        for (attempt in 1..AOA_CONNECT_MAX_ATTEMPTS) {
+        val maxAttempts = if (isRecoveryAttempt) 1 else AOA_CONNECT_MAX_ATTEMPTS
+        for (attempt in 1..maxAttempts) {
             try {
                 attemptConnection(callback)
                 return
             } catch (e: TransientAoaFailure) {
                 lastTransient = e.message
                 val remaining = deadline - System.currentTimeMillis()
-                if (attempt == AOA_CONNECT_MAX_ATTEMPTS || remaining <= AOA_CONNECT_RETRY_DELAY_MS) {
+                if (attempt == maxAttempts || remaining <= AOA_CONNECT_RETRY_DELAY_MS) {
                     break
                 }
                 LogUtil.w(
                     TAG,
-                    "AOA connect attempt $attempt/$AOA_CONNECT_MAX_ATTEMPTS failed transiently " +
+                    "AOA connect attempt $attempt/$maxAttempts failed transiently " +
                         "(${e.message}) — peer likely re-enumerated, retrying in ${AOA_CONNECT_RETRY_DELAY_MS}ms"
                 )
                 cleanupResources()
@@ -443,6 +469,8 @@ class CableAoaHostKernel(
             } catch (e: TerminalAoaFailure) {
                 handleConnectionError(e.message ?: "AOA connection failed", callback, InnerErrorCode.E212.code)
                 return
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 LogUtil.e(TAG, "Connection failed: ${e.message}")
                 handleConnectionError("Connection failed: ${e.message}", callback, InnerErrorCode.E212.code)
@@ -451,7 +479,7 @@ class CableAoaHostKernel(
         }
 
         handleConnectionError(
-            "AOA connection failed after $AOA_CONNECT_MAX_ATTEMPTS attempts: $lastTransient",
+            "AOA connection failed after $maxAttempts attempts: $lastTransient",
             callback,
             InnerErrorCode.E212.code
         )
@@ -536,6 +564,7 @@ class CableAoaHostKernel(
             state = ConnectionState.CONNECTING
         }
 
+        var openedConnection: UsbDeviceConnection? = null
         try {
             LogUtil.i(TAG, "Connecting to AOA device: ${getDeviceDisplayKey(device)}")
 
@@ -547,8 +576,10 @@ class CableAoaHostKernel(
             }
 
             // 2. Open device
+            currentCoroutineContext().ensureActive()
             val conn = usbManager.openDevice(device)
                 ?: throw Exception("Failed to open AOA device")
+            openedConnection = conn
 
             LogUtil.d(TAG, "Device opened successfully")
 
@@ -621,8 +652,12 @@ class CableAoaHostKernel(
                 return
             }
             // 7. Save resources
+            currentCoroutineContext().ensureActive()
             synchronized(stateLock) {
                 currentDevice = device
+                connectedUsbDevice = device
+                usbDisconnectEvidence.onConnected()
+                connectedUsbSerial = readAoaSerialIfPermitted(device)
                 connection = conn
                 interface_ = iface
                 endpointIn = epIn
@@ -648,10 +683,19 @@ class CableAoaHostKernel(
             LogUtil.i(TAG, "=== Connection established successfully ===")
             handleConnectionSuccess(callback, null)
 
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // The cancelled attempt may finish after a successor starts. Release only its own
+            // unpublished descriptor; shared resources belong to the current connection.
+            runCatching { openedConnection?.close() }
+            throw e
         } catch (e: TerminalAoaFailure) {
             cleanupResources()
             throw e
         } catch (e: Exception) {
+            if (!currentCoroutineContext().isActive) {
+                runCatching { openedConnection?.close() }
+                currentCoroutineContext().ensureActive()
+            }
             cleanupResources()
             // The device node disappeared from the system list -> peer re-enumeration, retryable.
             val stillPresent = usbManager.deviceList.containsKey(device.deviceName)
@@ -861,6 +905,7 @@ class CableAoaHostKernel(
      * Request permission and wait for result
      */
     private suspend fun requestPermissionAndWait(device: UsbDevice) {
+        if (isRecoveryAttempt) throw TerminalAoaFailure("USB permission required (authorization-required)")
         permissionLatch = CountDownLatch(1)
         permissionDenied = false
         pendingPermissionDevice = device
@@ -1011,6 +1056,7 @@ class CableAoaHostKernel(
      * Find target device
      */
     private fun findTargetDevice(): UsbDevice? {
+        if (isRecoveryAttempt) return UsbRecoveryPrerequisites.select(usbManager, connectedUsbDevice, connectedUsbSerial).device
         val devices = usbManager.deviceList
 
         if (devices.isEmpty()) {
@@ -1224,6 +1270,7 @@ class CableAoaHostKernel(
                     }
 
                     val bytesRead = currentConn.bulkTransfer(currentEpIn, buffer, buffer.size, 500)
+                    if (!isActive || connection !== currentConn || endpointIn !== currentEpIn) break
 
                     when {
                         bytesRead > 0 -> {
@@ -1236,7 +1283,7 @@ class CableAoaHostKernel(
                                 "[non-UTF8 data]"
                             }
 
-                            LogUtil.i(TAG, "📥 [Host] Received $bytesRead bytes (loop #$loopCount, connectionId=$connectionId)")
+                            LogUtil.d(TAG, "📥 [Host] Received $bytesRead bytes (loop #$loopCount, connectionId=$connectionId)")
                             LogUtil.d(TAG, "  Hex: $hexStr")
                             LogUtil.d(TAG, "  Text: $textStr")
 
@@ -1253,7 +1300,7 @@ class CableAoaHostKernel(
                             // Check if device is really disconnected
                             if (!isDeviceStillConnected()) {
                                 LogUtil.w(TAG, "❌ Device disconnected, stopping receive loop")
-                                scheduleKernelDisconnect("USB device removed (IN bulk timeout)")
+                                scheduleKernelDisconnect("USB device removed (IN bulk timeout)", currentConn)
                                 break
                             }
                             
@@ -1268,14 +1315,14 @@ class CableAoaHostKernel(
                         }
                     }
                 } catch (e: Exception) {
-                    if (isActive && state == ConnectionState.CONNECTED) {
+                    if (isActive && state == ConnectionState.CONNECTED && connection === currentConn) {
                         LogUtil.e(TAG, "❌ Receive error: ${e.message} (connectionId=$connectionId)")
                         e.printStackTrace()
 
                         // Check if exception is caused by device disconnection
                         if (!isDeviceStillConnected()) {
                             LogUtil.w(TAG, "❌ Device disconnected detected in exception handler, triggering disconnect")
-                            scheduleKernelDisconnect("USB device removed (receive exception)")
+                            scheduleKernelDisconnect("USB device removed (receive exception)", currentConn)
                             break
                         }
 
@@ -1312,6 +1359,7 @@ class CableAoaHostKernel(
      */
     private val permissionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (isRecoveryAttempt) return // AOA recovery and re-enumeration must stay non-interactive.
             if ("android.hardware.usb.action.USB_PERMISSION" != intent.action) {
                 return
             }
@@ -1370,6 +1418,8 @@ class CableAoaHostKernel(
 
                     if (device != null) {
                         LogUtil.i(TAG, "Device detached: ${getDeviceDisplayKey(device)}")
+                        // Retain evidence even if an earlier I/O error already released currentDevice.
+                        usbDisconnectEvidence.onDetached(device, connectedUsbDevice)
 
                         // If it's the currently connected device, trigger disconnect
                         if (isSameDevice(device, currentDevice) && state == ConnectionState.CONNECTED) {
@@ -1451,4 +1501,45 @@ class CableAoaHostKernel(
 
         LogUtil.i(TAG, "SimplifiedAoaHostKernel initialized")
     }
+
+    // SPEC-ESTABLISHED-RECOVERY-001 R8/R14 — AOA Host recovery identity + non-interactive prerequisite.
+
+    private fun readAoaSerialIfPermitted(device: UsbDevice): String? {
+        return try {
+            if (!usbManager.hasPermission(device)) null else device.serialNumber
+        } catch (e: Exception) {
+            LogUtil.w(TAG, "Unable to read AOA serial: ${e.message}")
+            null
+        }
+    }
+
+    /** The bound AOA device serial is the reliable terminal anchor; null => fail closed (R8). */
+    override fun captureTerminalIdentity():
+        com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity? {
+        currentDevice?.let { device ->
+            connectedUsbDevice = device
+            connectedUsbSerial = readAoaSerialIfPermitted(device)
+        }
+        val serial = connectedUsbSerial
+        return if (serial.isNullOrBlank()) null
+        else com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity(serial)
+    }
+
+    override suspend fun validateRecoveredIdentity(
+        expected: com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity
+    ): Boolean {
+        if (!expected.isReliable) return false
+        val device = currentDevice ?: return false
+        val current = readAoaSerialIfPermitted(device)
+        return !current.isNullOrBlank() && current == expected.anchor
+    }
+
+    /**
+     * Non-interactive prerequisite (R14): recovery proceeds only with EXISTING USB permission; a
+     * missing permission is Denied so switch/re-enumerate/device-open never triggers authorization UI.
+     */
+    override fun evaluateRecoveryPrerequisite():
+        com.sunmi.tapro.taplink.communication.interfaces.recovery.RecoveryPrereqResult =
+        UsbRecoveryPrerequisites.select(usbManager, connectedUsbDevice, connectedUsbSerial).result
+
 }

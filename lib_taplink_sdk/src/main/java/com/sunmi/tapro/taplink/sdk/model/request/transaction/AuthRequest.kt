@@ -24,7 +24,7 @@ import com.sunmi.tapro.taplink.sdk.model.common.StaffInfo
  * @author Tapro Team
  * @since 2025-01-XX
  */
-data class AuthRequest(
+class AuthRequest(
     val referenceOrderId: String,
     val transactionRequestId: String,
     val amount: AuthAmountInfo,
@@ -37,6 +37,71 @@ data class AuthRequest(
     val printReceipt: PrintReceipt? = PrintReceipt.AUTO,
     val signatureConfig: SignatureConfig? = null
 ) : BaseTransactionRequest() {
+
+    /** Copies business fields while retaining this request's local destination. */
+    fun copy(
+        referenceOrderId: String = this.referenceOrderId,
+        transactionRequestId: String = this.transactionRequestId,
+        amount: AuthAmountInfo = this.amount,
+        description: String? = this.description,
+        paymentMethod: PaymentMethodInfo? = this.paymentMethod,
+        attach: String? = this.attach,
+        notifyUrl: String? = this.notifyUrl,
+        requestTimeout: Long? = this.requestTimeout,
+        staffInfo: StaffInfo? = this.staffInfo,
+        printReceipt: PrintReceipt? = this.printReceipt,
+        signatureConfig: SignatureConfig? = this.signatureConfig
+    ): AuthRequest = copyRouteTo(AuthRequest(
+        referenceOrderId, transactionRequestId, amount, description, paymentMethod, attach, notifyUrl, requestTimeout, staffInfo, printReceipt, signatureConfig
+    ))
+
+    // Preserve the published value and destructuring operations.
+    operator fun component1(): String = referenceOrderId
+    operator fun component2(): String = transactionRequestId
+    operator fun component3(): AuthAmountInfo = amount
+    operator fun component4(): String? = description
+    operator fun component5(): PaymentMethodInfo? = paymentMethod
+    operator fun component6(): String? = attach
+    operator fun component7(): String? = notifyUrl
+    operator fun component8(): Long? = requestTimeout
+    operator fun component9(): StaffInfo? = staffInfo
+    operator fun component10(): PrintReceipt? = printReceipt
+    operator fun component11(): SignatureConfig? = signatureConfig
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is AuthRequest) return false
+        return referenceOrderId == other.referenceOrderId &&
+            transactionRequestId == other.transactionRequestId &&
+            amount == other.amount &&
+            description == other.description &&
+            paymentMethod == other.paymentMethod &&
+            attach == other.attach &&
+            notifyUrl == other.notifyUrl &&
+            requestTimeout == other.requestTimeout &&
+            staffInfo == other.staffInfo &&
+            printReceipt == other.printReceipt &&
+            signatureConfig == other.signatureConfig
+    }
+
+    override fun hashCode(): Int {
+        var result = referenceOrderId.hashCode()
+        result = 31 * result + transactionRequestId.hashCode()
+        result = 31 * result + amount.hashCode()
+        result = 31 * result + (description?.hashCode() ?: 0)
+        result = 31 * result + (paymentMethod?.hashCode() ?: 0)
+        result = 31 * result + (attach?.hashCode() ?: 0)
+        result = 31 * result + (notifyUrl?.hashCode() ?: 0)
+        result = 31 * result + (requestTimeout?.hashCode() ?: 0)
+        result = 31 * result + (staffInfo?.hashCode() ?: 0)
+        result = 31 * result + (printReceipt?.hashCode() ?: 0)
+        result = 31 * result + (signatureConfig?.hashCode() ?: 0)
+        return result
+    }
+
+    override fun toString(): String =
+        "AuthRequest(referenceOrderId=$referenceOrderId, transactionRequestId=$transactionRequestId, amount=$amount, description=$description, paymentMethod=$paymentMethod, attach=$attach, notifyUrl=$notifyUrl, requestTimeout=$requestTimeout, staffInfo=$staffInfo, printReceipt=$printReceipt, signatureConfig=$signatureConfig)"
+
 
     override fun validate(): ValidationResult {
         return TransactionRequestValidator.combineResults(
@@ -66,6 +131,10 @@ data class AuthRequest(
      * AuthRequest Builder
      */
     class Builder {
+        private var terminalSn: String? = null
+        /** Select a terminal; null uses the last successfully connected terminal. */
+        internal fun setTerminalSn(value: String?): Builder = apply { terminalSn = value }
+
         private var referenceOrderId: String? = null
         private var transactionRequestId: String? = null
         private var amount: AuthAmountInfo? = null
@@ -191,6 +260,7 @@ data class AuthRequest(
                 throw TransactionRequestValidationException(validationResult.errors)
             }
 
+            request.bindTerminalSn(terminalSn)
             return request
         }
     }

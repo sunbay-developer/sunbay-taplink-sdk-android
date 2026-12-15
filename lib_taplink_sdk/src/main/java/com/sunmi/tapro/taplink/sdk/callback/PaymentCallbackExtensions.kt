@@ -54,7 +54,7 @@ fun PaymentCallback.onFailure(
  * Create and call onFailure using the error code string
  *
  * @param code Error code string
- * @param errorMsg Error message (plain text, e.g. "K004: Insufficient funds (051)")
+ * @param errorMsg Error message (plain text, e.g. "051: Insufficient funds")
  * @param traceId Tracking ID (optional)
  * @param referenceOrderId Merchant order Number (optional)
  * @param transactionId Transaction ID (optional)

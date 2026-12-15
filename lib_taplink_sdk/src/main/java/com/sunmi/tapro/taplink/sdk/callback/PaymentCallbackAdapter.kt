@@ -2,6 +2,8 @@ package com.sunmi.tapro.taplink.sdk.callback
 
 import com.sunmi.tapro.taplink.sdk.error.PaymentError
 import com.sunmi.tapro.taplink.sdk.model.common.PaymentEvent
+import com.sunmi.tapro.taplink.sdk.model.common.OfflineAcceptanceInfo
+import com.sunmi.tapro.taplink.sdk.model.common.SurchargeRemovalInfo
 import com.sunmi.tapro.taplink.sdk.model.response.PaymentResult
 
 /**
@@ -35,6 +37,15 @@ import com.sunmi.tapro.taplink.sdk.model.response.PaymentResult
  */
 abstract class PaymentCallbackAdapter : PaymentCallback {
 
+    override fun onOfflineAcceptanceRequired(
+        info: OfflineAcceptanceInfo,
+        decision: OfflineAcceptanceDecision
+    ) {}
+
+    override fun onSurchargeRemovalRequired(
+        info: SurchargeRemovalInfo,
+        decision: SurchargeRemovalDecision
+    ): Boolean = false
     override fun onProgress(event: PaymentEvent) {}
 
     override fun onSuccess(result: PaymentResult) {}

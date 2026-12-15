@@ -120,7 +120,7 @@ class HexFrameProtocol {
                     // Convert to original data
                     val originalData = hexToBytes(hexData)
                     if (originalData.isEmpty()) {
-                        LogUtil.w(TAG, "Failed to decode hex data: $hexData")
+                        LogUtil.w(TAG, "Failed to decode hex data: ${hexData.length} char(s)")
                         startIndex = frameStart + totalFrameLength
                         continue
                     }
@@ -165,7 +165,7 @@ class HexFrameProtocol {
             return try {
                 hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
             } catch (e: Exception) {
-                LogUtil.e(TAG, "Failed to convert hex to bytes: $hex")
+                LogUtil.e(TAG, "Failed to convert hex to bytes: ${hex.length} char(s)")
                 byteArrayOf()
             }
         }

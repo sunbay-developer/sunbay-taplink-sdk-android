@@ -1,11 +1,15 @@
+@file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+
 package com.sunmi.tapro.taplink.sdk.model.request.transaction
 
 import com.sunmi.tapro.taplink.sdk.enums.CardNetworkType
 import com.sunmi.tapro.taplink.sdk.enums.PrintReceipt
+import com.sunmi.tapro.taplink.sdk.enums.SafMode
 import com.sunmi.tapro.taplink.sdk.model.common.AmountInfo
 import com.sunmi.tapro.taplink.sdk.model.common.PaymentMethodInfo
 import com.sunmi.tapro.taplink.sdk.model.common.SignatureConfig
 import com.sunmi.tapro.taplink.sdk.model.common.StaffInfo
+import com.sunmi.tapro.taplink.sdk.model.common.SurchargeConfig
 import com.sunmi.tapro.taplink.sdk.model.common.TipConfig
 
 /**
@@ -23,13 +27,13 @@ import com.sunmi.tapro.taplink.sdk.model.common.TipConfig
  * @param notifyUrl Notification URL (optional)
  * @param requestTimeout Request timeout duration (optional, unit: milliseconds)
  * @param staffInfo Staff information (optional)
- * @param tipConfig Tip configuration (optional, mutually exclusive with amount.tipAmount)
+ * @param tipConfig Optional tip collection settings or adjustment policy. Only the adjustment policy can accompany amount.tipAmount.
  * @param signatureConfig Per-transaction signature configuration (optional)
  *
  * @author Tapro Team
  * @since 2025-01-XX
  */
-data class SaleRequest(
+class SaleRequest @kotlin.internal.LowPriorityInOverloadResolution constructor(
     val referenceOrderId: String,
     val transactionRequestId: String,
     val amount: AmountInfo,
@@ -43,15 +47,170 @@ data class SaleRequest(
     val tipConfig: TipConfig? = null,
     val printReceipt: PrintReceipt? = PrintReceipt.AUTO,
     val signatureConfig: SignatureConfig? = null,
+    val safMode: SafMode? = null,
 ) : BaseTransactionRequest() {
+
+    /**
+     * Surcharge rate configuration (optional). Mutually exclusive with amount.surchargeAmount.
+     * Kept outside the constructor so the published constructors and copy signatures stay unchanged.
+     */
+    var surchargeConfig: SurchargeConfig? = null
+        private set
+
+    // Keep the published constructor preferred for untyped Kotlin callable references.
+    constructor(
+        referenceOrderId: String,
+        transactionRequestId: String,
+        amount: AmountInfo,
+        description: String? = null,
+        paymentMethod: PaymentMethodInfo? = null,
+        cardNetworkType: CardNetworkType? = null,
+        attach: String? = null,
+        notifyUrl: String? = null,
+        requestTimeout: Long? = null,
+        staffInfo: StaffInfo? = null,
+        tipConfig: TipConfig? = null,
+        printReceipt: PrintReceipt? = PrintReceipt.AUTO,
+        signatureConfig: SignatureConfig? = null
+    ) : this(
+        referenceOrderId, transactionRequestId, amount, description, paymentMethod,
+        cardNetworkType, attach, notifyUrl, requestTimeout, staffInfo, tipConfig,
+        printReceipt, signatureConfig, null
+    )
+
+    /** Retains the published Kotlin copy/copy$default descriptors after SAF field additions. */
+    fun copy(
+        referenceOrderId: String = this.referenceOrderId,
+        transactionRequestId: String = this.transactionRequestId,
+        amount: AmountInfo = this.amount,
+        description: String? = this.description,
+        paymentMethod: PaymentMethodInfo? = this.paymentMethod,
+        cardNetworkType: CardNetworkType? = this.cardNetworkType,
+        attach: String? = this.attach,
+        notifyUrl: String? = this.notifyUrl,
+        requestTimeout: Long? = this.requestTimeout,
+        staffInfo: StaffInfo? = this.staffInfo,
+        tipConfig: TipConfig? = this.tipConfig,
+        printReceipt: PrintReceipt? = this.printReceipt,
+        signatureConfig: SignatureConfig? = this.signatureConfig
+    ): SaleRequest = copyRouteTo(SaleRequest(
+        referenceOrderId = referenceOrderId,
+        transactionRequestId = transactionRequestId,
+        amount = amount,
+        description = description,
+        paymentMethod = paymentMethod,
+        cardNetworkType = cardNetworkType,
+        attach = attach,
+        notifyUrl = notifyUrl,
+        requestTimeout = requestTimeout,
+        staffInfo = staffInfo,
+        tipConfig = tipConfig,
+        printReceipt = printReceipt,
+        signatureConfig = signatureConfig,
+        safMode = this.safMode
+    )).also { it.surchargeConfig = surchargeConfig }
+
+
+    /** Extended copy retains current SAF fields; the published arity remains preferred. */
+    @kotlin.internal.LowPriorityInOverloadResolution
+    fun copy(
+        referenceOrderId: String = this.referenceOrderId,
+        transactionRequestId: String = this.transactionRequestId,
+        amount: AmountInfo = this.amount,
+        description: String? = this.description,
+        paymentMethod: PaymentMethodInfo? = this.paymentMethod,
+        cardNetworkType: CardNetworkType? = this.cardNetworkType,
+        attach: String? = this.attach,
+        notifyUrl: String? = this.notifyUrl,
+        requestTimeout: Long? = this.requestTimeout,
+        staffInfo: StaffInfo? = this.staffInfo,
+        tipConfig: TipConfig? = this.tipConfig,
+        printReceipt: PrintReceipt? = this.printReceipt,
+        signatureConfig: SignatureConfig? = this.signatureConfig,
+        safMode: SafMode? = this.safMode
+    ): SaleRequest = copyRouteTo(SaleRequest(
+        referenceOrderId = referenceOrderId,
+        transactionRequestId = transactionRequestId,
+        amount = amount,
+        description = description,
+        paymentMethod = paymentMethod,
+        cardNetworkType = cardNetworkType,
+        attach = attach,
+        notifyUrl = notifyUrl,
+        requestTimeout = requestTimeout,
+        staffInfo = staffInfo,
+        tipConfig = tipConfig,
+        printReceipt = printReceipt,
+        signatureConfig = signatureConfig,
+        safMode = safMode
+    )).also { it.surchargeConfig = surchargeConfig }
+
+    // Explicit value operations preserve the published data-class API while copy is overloaded.
+    operator fun component1(): String = referenceOrderId
+    operator fun component2(): String = transactionRequestId
+    operator fun component3(): AmountInfo = amount
+    operator fun component4(): String? = description
+    operator fun component5(): PaymentMethodInfo? = paymentMethod
+    operator fun component6(): CardNetworkType? = cardNetworkType
+    operator fun component7(): String? = attach
+    operator fun component8(): String? = notifyUrl
+    operator fun component9(): Long? = requestTimeout
+    operator fun component10(): StaffInfo? = staffInfo
+    operator fun component11(): TipConfig? = tipConfig
+    operator fun component12(): PrintReceipt? = printReceipt
+    operator fun component13(): SignatureConfig? = signatureConfig
+    operator fun component14(): SafMode? = safMode
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SaleRequest) return false
+        return referenceOrderId == other.referenceOrderId &&
+            transactionRequestId == other.transactionRequestId &&
+            amount == other.amount &&
+            description == other.description &&
+            paymentMethod == other.paymentMethod &&
+            cardNetworkType == other.cardNetworkType &&
+            attach == other.attach &&
+            notifyUrl == other.notifyUrl &&
+            requestTimeout == other.requestTimeout &&
+            staffInfo == other.staffInfo &&
+            tipConfig == other.tipConfig &&
+            printReceipt == other.printReceipt &&
+            signatureConfig == other.signatureConfig &&
+            safMode == other.safMode &&
+            surchargeConfig == other.surchargeConfig
+    }
+
+    override fun hashCode(): Int {
+        var result = referenceOrderId.hashCode()
+        result = 31 * result + transactionRequestId.hashCode()
+        result = 31 * result + amount.hashCode()
+        result = 31 * result + (description?.hashCode() ?: 0)
+        result = 31 * result + (paymentMethod?.hashCode() ?: 0)
+        result = 31 * result + (cardNetworkType?.hashCode() ?: 0)
+        result = 31 * result + (attach?.hashCode() ?: 0)
+        result = 31 * result + (notifyUrl?.hashCode() ?: 0)
+        result = 31 * result + (requestTimeout?.hashCode() ?: 0)
+        result = 31 * result + (staffInfo?.hashCode() ?: 0)
+        result = 31 * result + (tipConfig?.hashCode() ?: 0)
+        result = 31 * result + (printReceipt?.hashCode() ?: 0)
+        result = 31 * result + (signatureConfig?.hashCode() ?: 0)
+        result = 31 * result + (safMode?.hashCode() ?: 0)
+        result = 31 * result + (surchargeConfig?.hashCode() ?: 0)
+        return result
+    }
+
+    override fun toString(): String =
+        "SaleRequest(referenceOrderId=$referenceOrderId, transactionRequestId=$transactionRequestId, amount=$amount, description=$description, paymentMethod=$paymentMethod, cardNetworkType=$cardNetworkType, attach=$attach, notifyUrl=$notifyUrl, requestTimeout=$requestTimeout, staffInfo=$staffInfo, tipConfig=$tipConfig, printReceipt=$printReceipt, signatureConfig=$signatureConfig, safMode=$safMode, surchargeConfig=$surchargeConfig)"
 
     override fun validate(): ValidationResult {
         return TransactionRequestValidator.combineResults(
             TransactionRequestValidator.validateReferenceOrderId(referenceOrderId),
             TransactionRequestValidator.validateTransactionRequestId(transactionRequestId),
             TransactionRequestValidator.validateAmount(amount),
-            TransactionRequestValidator.validateTipConfig(amount.tipAmount, tipConfig),
+            TransactionRequestValidator.validateSaleTipConfig(amount.tipAmount, tipConfig),
             TransactionRequestValidator.validateSignatureConfig(signatureConfig),
+            TransactionRequestValidator.validateSurchargeConfig("SALE", amount.surchargeAmount, surchargeConfig),
         )
     }
 
@@ -59,6 +218,7 @@ data class SaleRequest(
         /**
          * Create SaleRequest builder
          */
+        @JvmStatic
         fun builder(): Builder = Builder()
     }
 
@@ -66,6 +226,10 @@ data class SaleRequest(
      * SaleRequest Builder
      */
     class Builder {
+        private var terminalSn: String? = null
+        /** Select a terminal; null uses the last successfully connected terminal. */
+        internal fun setTerminalSn(value: String?): Builder = apply { terminalSn = value }
+
         private var referenceOrderId: String? = null
         private var transactionRequestId: String? = null
         private var amount: AmountInfo? = null
@@ -79,6 +243,8 @@ data class SaleRequest(
         private var tipConfig: TipConfig? = null
         private var printReceipt: PrintReceipt? = PrintReceipt.AUTO
         private var signatureConfig: SignatureConfig? = null
+        private var safMode: SafMode? = null
+        private var surchargeConfig: SurchargeConfig? = null
 
         /**
          * Set reference order ID
@@ -185,6 +351,20 @@ data class SaleRequest(
         }
 
         /**
+         * Set the surcharge rate configuration. Mutually exclusive with amount.surchargeAmount.
+         */
+        fun setSurchargeConfig(surchargeConfig: SurchargeConfig): Builder {
+            this.surchargeConfig = surchargeConfig
+            return this
+        }
+
+        /** Set the optional Store-and-Forward routing policy for this sale. */
+        fun setSafMode(safMode: SafMode): Builder {
+            this.safMode = safMode
+            return this
+        }
+
+        /**
          * Build SaleRequest instance
          * 
          * @throws TransactionRequestValidationException If validation fails
@@ -204,13 +384,16 @@ data class SaleRequest(
                 tipConfig = tipConfig,
                 printReceipt = printReceipt,
                 signatureConfig = signatureConfig,
+                safMode = safMode,
             )
+            request.surchargeConfig = surchargeConfig
 
             val validationResult = request.validate()
             if (!validationResult.isValid) {
                 throw TransactionRequestValidationException(validationResult.errors)
             }
 
+            request.bindTerminalSn(terminalSn)
             return request
         }
     }

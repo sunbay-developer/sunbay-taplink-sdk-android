@@ -17,7 +17,7 @@ import com.sunmi.tapro.taplink.sdk.enums.PrintReceipt
  * @author Tapro Team
  * @since 2025-01-XX
  */
-data class VoidRequest(
+class VoidRequest(
     val originalTransactionId: String? = null,
     val originalTransactionRequestId: String? = null,
     val transactionRequestId: String,
@@ -26,6 +26,55 @@ data class VoidRequest(
     val notifyUrl: String? = null,
     val printReceipt: PrintReceipt? = PrintReceipt.AUTO
 ) : BaseTransactionRequest() {
+
+    /** Copies business fields while retaining this request's local destination. */
+    fun copy(
+        originalTransactionId: String? = this.originalTransactionId,
+        originalTransactionRequestId: String? = this.originalTransactionRequestId,
+        transactionRequestId: String = this.transactionRequestId,
+        description: String? = this.description,
+        attach: String? = this.attach,
+        notifyUrl: String? = this.notifyUrl,
+        printReceipt: PrintReceipt? = this.printReceipt
+    ): VoidRequest = copyRouteTo(VoidRequest(
+        originalTransactionId, originalTransactionRequestId, transactionRequestId, description, attach, notifyUrl, printReceipt
+    ))
+
+    // Preserve the published value and destructuring operations.
+    operator fun component1(): String? = originalTransactionId
+    operator fun component2(): String? = originalTransactionRequestId
+    operator fun component3(): String = transactionRequestId
+    operator fun component4(): String? = description
+    operator fun component5(): String? = attach
+    operator fun component6(): String? = notifyUrl
+    operator fun component7(): PrintReceipt? = printReceipt
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is VoidRequest) return false
+        return originalTransactionId == other.originalTransactionId &&
+            originalTransactionRequestId == other.originalTransactionRequestId &&
+            transactionRequestId == other.transactionRequestId &&
+            description == other.description &&
+            attach == other.attach &&
+            notifyUrl == other.notifyUrl &&
+            printReceipt == other.printReceipt
+    }
+
+    override fun hashCode(): Int {
+        var result = (originalTransactionId?.hashCode() ?: 0)
+        result = 31 * result + (originalTransactionRequestId?.hashCode() ?: 0)
+        result = 31 * result + transactionRequestId.hashCode()
+        result = 31 * result + (description?.hashCode() ?: 0)
+        result = 31 * result + (attach?.hashCode() ?: 0)
+        result = 31 * result + (notifyUrl?.hashCode() ?: 0)
+        result = 31 * result + (printReceipt?.hashCode() ?: 0)
+        return result
+    }
+
+    override fun toString(): String =
+        "VoidRequest(originalTransactionId=$originalTransactionId, originalTransactionRequestId=$originalTransactionRequestId, transactionRequestId=$transactionRequestId, description=$description, attach=$attach, notifyUrl=$notifyUrl, printReceipt=$printReceipt)"
+
 
     init {
         require(originalTransactionId != null || originalTransactionRequestId != null) {
@@ -54,6 +103,10 @@ data class VoidRequest(
      * VoidRequest Builder
      */
     class Builder {
+        private var terminalSn: String? = null
+        /** Select a terminal; null uses the last successfully connected terminal. */
+        internal fun setTerminalSn(value: String?): Builder = apply { terminalSn = value }
+
         private var originalTransactionId: String? = null
         private var originalTransactionRequestId: String? = null
         private var transactionRequestId: String? = null
@@ -139,6 +192,7 @@ data class VoidRequest(
                 throw TransactionRequestValidationException(validationResult.errors)
             }
 
+            request.bindTerminalSn(terminalSn)
             return request
         }
     }

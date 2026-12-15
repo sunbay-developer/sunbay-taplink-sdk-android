@@ -7,6 +7,10 @@ package com.sunmi.tapro.taplink.communication.lan
  * of the public SDK configuration protocol.
  */
 data class LanConnectionOptions(
+    val connectionIntent: String = "EXPLICIT",
+    val recoveryRequest: (() -> com.sunmi.tapro.taplink.communication.lan.session.LanRequestReference?)? = null,
     val allowServiceDiscoveryFallback: Boolean = true,
-    val enableServiceMonitoring: Boolean = true
+    val enableServiceMonitoring: Boolean = true,
+    // Fast transaction recovery opts out to preserve its existing callback path.
+    val deferHandshakeFailureCallbacks: Boolean = true
 )
