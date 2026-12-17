@@ -733,7 +733,7 @@ class CableAoaAccessoryKernel(
                                 "[non-UTF8 data]"
                             }
                             
-                            LogUtil.i(TAG, "📥 [Accessory] Received $bytesRead bytes (loop #$loopCount, connectionId=$connectionId)")
+                            LogUtil.d(TAG, "📥 [Accessory] Received $bytesRead bytes (loop #$loopCount, connectionId=$connectionId)")
                             LogUtil.d(TAG, "  Hex: $hexStr")
                             LogUtil.d(TAG, "  Text: $textStr")
                             

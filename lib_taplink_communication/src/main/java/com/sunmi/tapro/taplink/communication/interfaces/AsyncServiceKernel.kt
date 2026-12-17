@@ -67,6 +67,13 @@ abstract class AsyncServiceKernel(
      */
     protected var currentConnectionCallback: ConnectionCallback? = null
 
+    @Volatile
+    protected var isRecoveryAttempt = false
+
+    override fun configureRecoveryAttempt(recovering: Boolean) {
+        isRecoveryAttempt = recovering
+    }
+
     /**
      * Implement IServiceKernel interface: connect to service
      */

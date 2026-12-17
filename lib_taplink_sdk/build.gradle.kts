@@ -6,9 +6,9 @@ plugins {
 
 // ==================== Constants Configuration ====================
 object SdkVersion {
-    const val CODE = 18
+    const val CODE = 19
 
-    const val NAME = "1.1.0"
+    const val NAME = "1.1.1"
 }
 
 object BuildConfig {
@@ -55,7 +55,10 @@ android {
 
     kotlinOptions {
         jvmTarget = BuildConfig.JAVA_VERSION.toString()
-        freeCompilerArgs += listOf("-Xskip-metadata-version-check")
+        freeCompilerArgs += listOf(
+            "-Xskip-metadata-version-check",
+            "-Xjvm-default=all-compatibility"
+        )
     }
 
     buildFeatures {

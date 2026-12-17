@@ -6,6 +6,7 @@ import com.sunmi.tapro.taplink.sdk.model.common.CardInfo
 import com.sunmi.tapro.taplink.sdk.model.common.PaymentEvent
 import com.sunmi.tapro.taplink.sdk.model.common.PaymentMethodInfo
 import com.sunmi.tapro.taplink.sdk.model.common.TransactionAmount
+import com.sunmi.tapro.taplink.sdk.enums.SafStatus
 import com.sunmi.tapro.taplink.sdk.model.response.MerchantMid
 import com.sunmi.tapro.taplink.sdk.model.response.PaymentResult
 import com.sunmi.tapro.taplink.sdk.model.response.Terminal
@@ -53,8 +54,13 @@ internal object TaplinkJsonBridge {
         )
     }
 
-    fun parsePaymentResult(json: String): PaymentResult {
-        val root = parseObject(json)
+    fun parsePaymentResult(json: String): PaymentResult = parsePaymentResult(parseObject(json))
+
+    fun parsePaymentResult(root: JSONObject): PaymentResult {
+        val safStatus = stringOrNull(root, "safStatus")?.let { value ->
+            SafStatus.values().firstOrNull { it.name.equals(value, ignoreCase = true) }
+                ?: throw JSONException("Invalid safStatus")
+        }
         return PaymentResult(
             code = requiredString(root, "code"),
             message = stringOrNull(root, "message"),
@@ -69,7 +75,10 @@ internal object TaplinkJsonBridge {
             amount = objectOrNull(root, "amount")?.let(::parseTransactionAmount),
             createTime = stringOrNull(root, "createTime"),
             completeTime = stringOrNull(root, "completeTime"),
-            cardInfo = objectOrNull(root, "cardInfo")?.let(::parseCardInfo),
+            cardInfo = objectOrNull(root, "cardInfo")?.let { card ->
+                val info = parseCardInfo(card)
+                if (safStatus == null) info else info.copy(maskedPan = maskedPan(card))
+            },
             batchNo = intOrNull(root, "batchNo"),
             voucherNo = stringOrNull(root, "voucherNo"),
             stan = stringOrNull(root, "stan"),
@@ -88,7 +97,8 @@ internal object TaplinkJsonBridge {
             originalTransactionId = stringOrNull(root, "originalTransactionId"),
             originalTransactionRequestId = stringOrNull(root, "originalTransactionRequestId"),
             taproVersion = stringOrNull(root, "taproVersion"),
-            deviceId = stringOrNull(root, "deviceId")
+            deviceId = stringOrNull(root, "deviceId"),
+            safStatus = safStatus
         )
     }
 
@@ -171,18 +181,21 @@ internal object TaplinkJsonBridge {
     private fun decimalOrNull(source: JSONObject, key: String): BigDecimal? =
         stringOrNull(source, key)?.let(::BigDecimal)
 
-    private fun parseTransactionAmount(source: JSONObject) = TransactionAmount(
-        priceCurrency = requiredString(source, "priceCurrency"),
-        transAmount = decimalOrNull(source, "transAmount")
-            ?: throw JSONException("Missing transAmount"),
-        orderAmount = decimalOrNull(source, "orderAmount")
-            ?: throw JSONException("Missing orderAmount"),
+    fun parseTransactionAmount(source: JSONObject) = TransactionAmount(
+        priceCurrency = stringOrNull(source, "priceCurrency"),
+        transAmount = decimalOrNull(source, "transAmount"),
+        orderAmount = decimalOrNull(source, "orderAmount"),
         taxAmount = decimalOrNull(source, "taxAmount"),
         serviceFee = decimalOrNull(source, "serviceFee"),
         surchargeAmount = decimalOrNull(source, "surchargeAmount"),
         tipAmount = decimalOrNull(source, "tipAmount"),
         cashbackAmount = decimalOrNull(source, "cashbackAmount")
     )
+
+    private val unmaskedDigits = Regex("\\d{7,}")
+
+    fun maskedPan(card: JSONObject): String? =
+        stringOrNull(card, "maskedPan")?.takeIf { it.contains('*') && it.length <= 32 && !unmaskedDigits.containsMatchIn(it) }
 
     private fun parseCardInfo(source: JSONObject) = CardInfo(
         maskedPan = stringOrNull(source, "maskedPan"),

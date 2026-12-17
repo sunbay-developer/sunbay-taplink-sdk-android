@@ -26,7 +26,11 @@ import com.sunmi.tapro.taplink.communication.protocol.ProtocolParseResult
  * @author Tapro Team
  * @since 2025-01-01
  */
-class TaplinkServiceKernel private constructor(context: Context) {
+class TaplinkServiceKernel private constructor(
+    context: Context,
+    private val sessionScoped: Boolean = false,
+    private val physicalKernelFactory: ((String) -> IServiceKernel?)? = null
+) {
     private val TAG = "TaplinkServiceKernel"
 
     /**
@@ -63,6 +67,7 @@ class TaplinkServiceKernel private constructor(context: Context) {
         appSecretKey: String,
         taproAppWidthRatio: Float? = null,
         lanConnectionOptions: LanConnectionOptions? = null,
+        recoveryAttempt: Boolean = false,
         connectionCallback: ConnectionCallback
     ) {
         if (!isInitialized()) {
@@ -81,7 +86,8 @@ class TaplinkServiceKernel private constructor(context: Context) {
         }
 
         // Dynamically get corresponding service kernel based on protocol type
-        val serviceKernel = getServiceKernelByProtocol(parseResult, appid, appSecretKey, taproAppWidthRatio)
+        val serviceKernel = physicalKernelFactory?.invoke(protocol)
+            ?: getServiceKernelByProtocol(parseResult, appid, appSecretKey, taproAppWidthRatio)
         if (serviceKernel == null) {
             connectionCallback.onDisconnected(
                 InnerErrorCode.E214.code,
@@ -125,6 +131,7 @@ class TaplinkServiceKernel private constructor(context: Context) {
         currentServiceKernel = serviceKernel
 
         // Call connection method of corresponding service
+        serviceKernel.configureRecoveryAttempt(recoveryAttempt)
         serviceKernel.connect(protocol, connectionCallback)
     }
 
@@ -159,7 +166,7 @@ class TaplinkServiceKernel private constructor(context: Context) {
         if (current != null && isServiceKernelOfType(current, serviceType)) {
             val status = current.getConnectionStatus()
             if (status == InnerConnectionStatus.DISCONNECTED) {
-                LogUtil.d(TAG, "Reusing existing service kernel of type: $serviceType")
+                LogUtil.i(TAG, "Reusing existing service kernel of type: $serviceType")
                 return current
             }
         }
@@ -191,24 +198,24 @@ class TaplinkServiceKernel private constructor(context: Context) {
     ): IServiceKernel {
         return when (serviceType) {
             ServiceType.LAN -> {
-                LogUtil.d(TAG, "Creating LAN service")
+                LogUtil.i(TAG, "Creating LAN service")
                 LanClientKernel(appId, appSecretKey, mContext)
             }
             ServiceType.USB -> {
-                LogUtil.d(TAG, "Creating USB service")
+                LogUtil.i(TAG, "Creating USB service")
                 CableAoaHostKernel(appId, appSecretKey, mContext)
             }
             ServiceType.SERIAL -> {
-                LogUtil.d(TAG, "Creating Serial service (RS232 Hex mode)")
+                LogUtil.i(TAG, "Creating Serial service (RS232 Hex mode)")
                 SerialServiceKernel(appId, appSecretKey, mContext)
             }
             ServiceType.VSP -> {
-                LogUtil.d(TAG, "Creating VSP service")
+                LogUtil.i(TAG, "Creating VSP service")
                 VSPClientKernel(appId, appSecretKey, mContext)
             }
             ServiceType.LOCAL -> {
-                LogUtil.d(TAG, "Creating Local service")
-                LocalServiceKernel(appId, appSecretKey, taproAppWidthRatio)
+                LogUtil.i(TAG, "Creating Local service")
+                LocalServiceKernel(appId, appSecretKey, taproAppWidthRatio, mContext)
             }
         }
     }
@@ -285,7 +292,7 @@ class TaplinkServiceKernel private constructor(context: Context) {
      * @return Boolean Whether the singleton instance has been created
      */
     fun isInitialized(): Boolean {
-        return instance != null
+        return sessionScoped || instance != null
     }
 
     /**
@@ -308,6 +315,13 @@ class TaplinkServiceKernel private constructor(context: Context) {
     }
 
     companion object {
+        /** Creates a transport owner for one SDK session. */
+        fun createSession(context: Context): TaplinkServiceKernel = TaplinkServiceKernel(context, sessionScoped = true)
+
+        /** Supplies a physical transport while retaining the regular protocol and session stack. */
+        fun createSession(context: Context, physicalKernelFactory: (String) -> IServiceKernel?): TaplinkServiceKernel =
+            TaplinkServiceKernel(context, sessionScoped = true, physicalKernelFactory = physicalKernelFactory)
+
         /** Transport type, used to select and reuse the correct kernel implementation. */
         private enum class ServiceType { LAN, USB, SERIAL, VSP, LOCAL }
 

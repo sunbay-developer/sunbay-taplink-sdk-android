@@ -84,7 +84,7 @@ class HexFrameBuffer(
 
         val success = dataQueue.offer(data)
         if (!success) {
-            LogUtil.w(TAG, "Data queue is full, dropping data: ${String(data)}")
+            LogUtil.w(TAG, "Data queue is full, dropping data: ${data.size} byte(s)")
         }
         return success
     }
@@ -225,7 +225,7 @@ class HexFrameBuffer(
                         currentTime - lastDataTimestamp > messageTimeoutMs
                     ) {
 
-                        LogUtil.w(TAG, "Hex message timeout, clearing buffer: ${hexBuffer.toString()}")
+                        LogUtil.w(TAG, "Hex message timeout, clearing buffer: ${hexBuffer.length} char(s)")
                         hexBuffer.clear()
                         lastDataTimestamp = 0L
                     }

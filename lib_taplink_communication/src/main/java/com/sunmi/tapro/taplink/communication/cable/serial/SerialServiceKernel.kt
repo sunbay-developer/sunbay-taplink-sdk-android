@@ -15,6 +15,8 @@ import com.sunmi.tapro.taplink.communication.enums.InnerErrorCode
 import com.sunmi.tapro.taplink.communication.interfaces.AsyncServiceKernel
 import com.sunmi.tapro.taplink.communication.interfaces.ConnectionCallback
 import com.sunmi.tapro.taplink.communication.interfaces.InnerCallback
+import com.sunmi.tapro.taplink.communication.interfaces.recovery.UsbRecoveryPrerequisites
+import com.sunmi.tapro.taplink.communication.interfaces.recovery.UsbDisconnectEvidence
 import com.sunmi.tapro.taplink.communication.cable.vsp.VspHandshake
 import com.sunmi.tapro.taplink.communication.protocol.HexFrameBuffer
 import com.sunmi.tapro.taplink.communication.protocol.HexFrameProtocol
@@ -26,6 +28,8 @@ import com.hoho.android.usbserial.driver.UsbSerialProber
 import com.hoho.android.usbserial.util.SerialInputOutputManager
 import kotlin.jvm.Volatile
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -108,6 +112,19 @@ open class SerialServiceKernel(
     private var targetDeviceName: String? = null
     private var portNum: Int = 0
 
+    /**
+     * SPEC-ESTABLISHED-RECOVERY-001 R8: the bound USB device and its serial (readable only with
+     * existing permission) as the reliable RS232 terminal anchor. Null serial => no trusted anchor.
+     */
+    @Volatile
+    private var connectedUsbDevice: UsbDevice? = null
+    private val usbDisconnectEvidence = UsbDisconnectEvidence()
+
+    override fun isUsbDeviceDetached(): Boolean = usbDisconnectEvidence.isDetached(usbManager, connectedUsbDevice)
+
+    @Volatile
+    private var connectedUsbSerial: String? = null
+
     /** Preserved for [notifyConnectionSuccess] extra map (parity/stopBits as in [ProtocolParseResult.SerialProtocol]). */
     private var lastSerialParityLabel: String = ""
     private var lastSerialStopBitsProtocol: Int = 1
@@ -176,6 +193,17 @@ open class SerialServiceKernel(
     // Permission request broadcast receiver
     private val permissionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == UsbManager.ACTION_USB_DEVICE_DETACHED) {
+                val port = usbSerialPort
+                val callback = currentConnectionCallback
+                @Suppress("DEPRECATION")
+                val device: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                if (usbDisconnectEvidence.onDetached(device, connectedUsbDevice)) {
+                    notifySerialLinkLost("USB device detached", InnerErrorCode.E213.code, port, callback)
+                }
+                return
+            }
+            if (isRecoveryAttempt) return // Ignore replies retained from explicit-connect attempts.
             LogUtil.d(TAG, "USB permission broadcast received: ${intent.action}")
             if (permissionAction == intent.action) {
                 // Cancel timeout task
@@ -188,7 +216,9 @@ open class SerialServiceKernel(
                 LogUtil.d(TAG, "USB permission result: $permissionGranted")
 
                 // Retry connection — USB open then wait for peer handshake before reporting CONNECTED
+                val permissionCallback = currentConnectionCallback
                 scope.launch {
+                    if (isRecoveryAttempt || currentConnectionCallback !== permissionCallback) return@launch
                     when (continueConnection()) {
                         SerialUsbConnectResult.Failed -> {
                             if (usbPermission == UsbPermission.Denied) {
@@ -201,7 +231,7 @@ open class SerialServiceKernel(
                             }
                         }
                         SerialUsbConnectResult.PermissionPending -> Unit
-                        SerialUsbConnectResult.SerialReady -> startPeerHandshakeAwait()
+                        SerialUsbConnectResult.SerialReady -> startPeerHandshakeAwait(permissionCallback)
                     }
                 }
             }
@@ -292,6 +322,7 @@ open class SerialServiceKernel(
      * Tapro [TaproRS232ServiceKernel] uses this inside [runSerialConnectLoop] to poll until a cable is plugged in.
      */
     protected suspend fun connectSerialSingleAttempt(): Boolean {
+        val callback = currentConnectionCallback
         return try {
             prepareHexFrameBufferForConnection()
             clearHandshakeStreamBuffer()
@@ -299,11 +330,15 @@ open class SerialServiceKernel(
                 SerialUsbConnectResult.Failed -> false
                 SerialUsbConnectResult.PermissionPending -> true
                 SerialUsbConnectResult.SerialReady -> {
-                    startPeerHandshakeAwait()
+                    currentCoroutineContext().ensureActive()
+                    startPeerHandshakeAwait(callback)
                     true
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
             LogUtil.e(TAG, "connectSerialSingleAttempt: ${e.message}")
             false
         }
@@ -324,6 +359,12 @@ open class SerialServiceKernel(
             return
         }
 
+        val sendingContext = currentCoroutineContext()
+        val (sendingPort, sendingCallback) = synchronized(this) {
+            sendingContext.ensureActive()
+            usbSerialPort to currentConnectionCallback
+        }
+
         // sendData already holds sendMutex; do not nest withSendLock (Mutex is not reentrant).
         try {
             val originalString = String(data)
@@ -332,14 +373,15 @@ open class SerialServiceKernel(
             val frameData = HexFrameProtocol.encode(data)
             LogUtil.d(TAG, "Serial sending hex frame: ${String(frameData)} (${frameData.size} bytes)")
 
-            usbSerialPort?.write(frameData, 2000)
+            sendingPort?.write(frameData, 2000)
             LogUtil.d(TAG, "Serial hex data sent successfully: ${frameData.size} bytes")
         } catch (e: IOException) {
             LogUtil.e(TAG, "Failed to send serial hex data: ${e.message}")
             callback?.onError(InnerErrorCode.E304.code, e.message ?: InnerErrorCode.E304.description)
 
             // Send failure may indicate connection lost — must notify ConnectionCallback so SDK layer runs DISCONNECTED/ERROR flow
-            notifySerialLinkLost("Serial send failed: ${e.message ?: "IOException"}")
+            notifySerialLinkLost("Serial send failed: ${e.message ?: "IOException"}",
+                expectedPort = sendingPort, expectedCallback = sendingCallback)
         } catch (e: Exception) {
             LogUtil.e(TAG, "Unexpected error sending serial hex data: ${e.message}")
             callback?.onError(InnerErrorCode.E304.code, e.message ?: InnerErrorCode.E304.description)
@@ -362,22 +404,26 @@ open class SerialServiceKernel(
             permissionTimeoutJob = null
 
             // Stop reads before tearing down the hex buffer so late chunks are not dropped as "buffer stopped"
-            usbIoManager?.setListener(null)
-            usbIoManager?.stop()
-            usbIoManager = null
+            val (retiredIoManager, retiredBuffer, retiredPort, retiredConnection) = synchronized(this) {
+                val resources = SerialResources(usbIoManager, hexFrameBuffer, usbSerialPort, usbConnection)
+                usbIoManager = null
+                hexFrameBuffer = null
+                usbSerialPort = null
+                usbConnection = null
+                usbSerialDriver = null
+                resources
+            }
 
-            hexFrameBuffer?.stop()
-            hexFrameBuffer = null
-
-            // Close serial port
-            usbSerialPort?.close()
-            usbSerialPort = null
-
-            // Close USB connection
-            usbConnection?.close()
-            usbConnection = null
-
-            usbSerialDriver = null
+            // Detach shared references first. One failed close must not retain the USB descriptor
+            // or prevent a subsequent explicit connect from opening the reinserted device.
+            runCatching { retiredIoManager?.setListener(null); retiredIoManager?.stop() }
+                .onFailure { LogUtil.w(TAG, "Error stopping serial IO: ${it.message}") }
+            runCatching { retiredBuffer?.stop() }
+                .onFailure { LogUtil.w(TAG, "Error stopping serial buffer: ${it.message}") }
+            runCatching { retiredPort?.close() }
+                .onFailure { LogUtil.w(TAG, "Error closing serial port: ${it.message}") }
+            runCatching { retiredConnection?.close() }
+                .onFailure { LogUtil.w(TAG, "Error closing serial USB connection: ${it.message}") }
 
             LogUtil.d(TAG, "Serial hex device disconnected successfully")
         } catch (e: Exception) {
@@ -410,7 +456,9 @@ open class SerialServiceKernel(
      * Do not reset [usbPermission] here — [permissionReceiver] calls this after the user grants/denies.
      */
     private suspend fun continueConnection(): SerialUsbConnectResult {
+        val callback = currentConnectionCallback
         return try {
+            currentCoroutineContext().ensureActive()
             if (usbPermission == UsbPermission.Denied) {
                 LogUtil.e(TAG, "USB permission denied")
                 return SerialUsbConnectResult.Failed
@@ -435,6 +483,9 @@ open class SerialServiceKernel(
 
             val connection = openUsbConnection(device)
             if (connection == null) {
+                currentCoroutineContext().ensureActive()
+                if (currentConnectionCallback !== callback) throw CancellationException("Retired serial open")
+                if (isRecoveryAttempt) return SerialUsbConnectResult.Failed
                 if (usbPermission == UsbPermission.Unknown) {
                     requestUsbPermission(device)
                     return SerialUsbConnectResult.PermissionPending
@@ -442,9 +493,13 @@ open class SerialServiceKernel(
                 return SerialUsbConnectResult.Failed
             }
 
-            if (establishSerialConnection(driver, connection)) SerialUsbConnectResult.SerialReady
+            if (establishSerialConnection(driver, connection, callback)) SerialUsbConnectResult.SerialReady
             else SerialUsbConnectResult.Failed
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (currentConnectionCallback !== callback) throw CancellationException("Retired serial open")
             LogUtil.e(TAG, "Failed to connect to serial device: ${e.message}")
             SerialUsbConnectResult.Failed
         }
@@ -458,11 +513,14 @@ open class SerialServiceKernel(
      * After [notifyConnectionSuccess], [startRs232HandshakeKeepalive] continues REQ/ACK liveness;
      * [serialHandshakeSilenceJob] treats no peer handshake or payload activity for [RS232_HSK_PEER_SILENCE_MS] as disconnect.
      */
-    private fun startPeerHandshakeAwait() {
+    private fun startPeerHandshakeAwait(expectedCallback: ConnectionCallback?) {
+        if (currentConnectionCallback !== expectedCallback) return
         if (currentInnerConnectionStatus != InnerConnectionStatus.CONNECTING) {
             LogUtil.w(TAG, "startPeerHandshakeAwait ignored: status=$currentInnerConnectionStatus")
             return
         }
+        val port = usbSerialPort ?: return
+        val callback = currentConnectionCallback
         stopPeerHandshakeAwait()
         awaitingPeerHandshake = true
         peerHandshakeEverSeen = false
@@ -471,19 +529,23 @@ open class SerialServiceKernel(
         peerHandshakeAwaitSendJob = scope.launch {
             try {
                 var first = true
-                while (isActive && awaitingPeerHandshake) {
+                while (isActive && awaitingPeerHandshake && isCurrentSerialSession(port, callback)) {
                     try {
                         withSendLock {
-                            val port = usbSerialPort ?: return@withSendLock
+                            if (!isCurrentSerialSession(port, callback)) return@withSendLock
                             port.write(VspHandshake.REQ.toByteArray(Charsets.UTF_8), 2000)
                         }
                         if (first) {
                             first = false
                             LogUtil.d(TAG, "Peer handshake: first REQ sent immediately after serial open (active probe)")
                         }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         LogUtil.e(TAG, "Peer handshake REQ send failed: ${e.message}")
-                        failPeerHandshakeAwait("Peer handshake REQ failed: ${e.message ?: "IOException"}")
+                        if (isCurrentSerialSession(port, callback)) {
+                            failPeerHandshakeAwait("Peer handshake REQ failed: ${e.message ?: "IOException"}")
+                        }
                         break
                     }
                     if (!awaitingPeerHandshake) break
@@ -497,7 +559,7 @@ open class SerialServiceKernel(
         peerHandshakeAwaitTimeoutJob = scope.launch {
             try {
                 delay(VspHandshake.DEFAULT_TIMEOUT_MS)
-                if (awaitingPeerHandshake) {
+                if (awaitingPeerHandshake && isCurrentSerialSession(port, callback)) {
                     LogUtil.e(TAG, "Peer handshake timed out after ${VspHandshake.DEFAULT_TIMEOUT_MS}ms")
                     failPeerHandshakeAwait(
                         "Peer handshake timeout (${VspHandshake.DEFAULT_TIMEOUT_MS}ms) — no REQ/ACK from peer"
@@ -565,7 +627,9 @@ open class SerialServiceKernel(
      * Find USB device (references RS232NormalAdapter.findUsbDevice)
      */
     private fun findUsbDevice(): UsbDevice? {
-        val usbDeviceList = usbManager.deviceList.values
+        val usbDeviceList = if (isRecoveryAttempt) {
+            listOfNotNull(UsbRecoveryPrerequisites.select(usbManager, connectedUsbDevice, connectedUsbSerial).device)
+        } else usbManager.deviceList.values
 
         LogUtil.d(TAG, "Scanning ${usbDeviceList.size} USB devices...")
 
@@ -649,7 +713,7 @@ open class SerialServiceKernel(
     private fun openUsbConnection(device: UsbDevice): UsbDeviceConnection? {
         var hasPermission = usbManager.hasPermission(device)
 
-        if (!hasPermission) {
+        if (!hasPermission && !isRecoveryAttempt) {
             // Try auto-grant permission (references RS232NormalAdapter.grantUsbDevicePermission)
             hasPermission = grantUsbDevicePermission(device)
         }
@@ -665,6 +729,10 @@ open class SerialServiceKernel(
      * Request USB permission
      */
     private fun requestUsbPermission(device: UsbDevice) {
+        if (isRecoveryAttempt) {
+            notifyConnectionError("USB permission required (authorization-required)", InnerErrorCode.E252)
+            return
+        }
         LogUtil.d(TAG, "Requesting USB permission for: ${device.deviceName}")
 
         usbPermission = UsbPermission.Requested
@@ -708,56 +776,126 @@ open class SerialServiceKernel(
     /**
      * Establish serial port connection (references RS232NormalAdapter connection establishment process)
      */
-    private fun establishSerialConnection(driver: UsbSerialDriver, connection: UsbDeviceConnection): Boolean {
-        return try {
-            // Use specified port number (references RS232NormalAdapter)
-            val port = driver.ports[portNum]
+    private data class SerialResources(
+        val io: SerialInputOutputManager?, val buffer: HexFrameBuffer?,
+        val port: UsbSerialPort?, val connection: UsbDeviceConnection?
+    )
 
-            // Open serial port
+    private suspend fun establishSerialConnection(
+        driver: UsbSerialDriver, connection: UsbDeviceConnection, ownerCallback: ConnectionCallback?
+    ): Boolean {
+        val ownerContext = currentCoroutineContext()
+        var port: UsbSerialPort? = null
+        var io: SerialInputOutputManager? = null
+        var published = false
+        try {
+            ownerContext.ensureActive()
+            port = driver.ports[portNum]
             port.open(connection)
-
-            // Set serial port parameters
             port.setParameters(baudRate, dataBits, stopBits, parity)
-
-            // Save references
-            usbSerialPort = port
-            usbSerialDriver = driver
-            usbConnection = connection
-
-            // Start IO manager
-            usbIoManager = SerialInputOutputManager(port, serialInputOutputListener)
-            usbIoManager?.start()
-
-            LogUtil.d(TAG, "Serial connection established successfully")
-            LogUtil.d(TAG, "Device: ${driver.device.deviceName}")
-            LogUtil.d(TAG, "Parameters: baudRate=$baudRate, dataBits=$dataBits, parity=$parity, stopBits=$stopBits")
-            LogUtil.d(TAG, "Port: $portNum")
-
-            true
+            val serial = readUsbSerialIfPermitted(driver.device)
+            synchronized(this) {
+                ownerContext.ensureActive()
+                if (currentConnectionCallback !== ownerCallback) throw CancellationException("Retired serial open")
+                io = SerialInputOutputManager(port, createSerialInputOutputListener(port, ownerCallback))
+                usbSerialPort = port
+                usbSerialDriver = driver
+                usbConnection = connection
+                usbIoManager = io
+                connectedUsbDevice = driver.device
+                connectedUsbSerial = serial
+                usbDisconnectEvidence.onConnected()
+                io?.start()
+                published = true
+            }
+            return true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            ownerContext.ensureActive()
+            if (currentConnectionCallback !== ownerCallback) throw CancellationException("Retired serial open")
             LogUtil.e(TAG, "Failed to establish serial connection: ${e.message}")
-            false
+            return false
+        } finally {
+            if (!published) {
+                synchronized(this) {
+                    if (usbConnection === connection) {
+                        usbConnection = null
+                        usbSerialPort = null
+                        usbSerialDriver = null
+                        usbIoManager = null
+                    }
+                }
+                runCatching { io?.setListener(null); io?.stop() }
+                runCatching { port?.close() }
+                runCatching { connection.close() }
+            }
         }
     }
+
+    // SPEC-ESTABLISHED-RECOVERY-001 R8/R14 — RS232 recovery identity + non-interactive prerequisite.
+
+    private fun readUsbSerialIfPermitted(device: UsbDevice): String? {
+        return try {
+            if (!usbManager.hasPermission(device)) null else device.serialNumber
+        } catch (e: Exception) {
+            LogUtil.w(TAG, "Unable to read USB serial: ${e.message}")
+            null
+        }
+    }
+
+    override fun captureTerminalIdentity():
+        com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity? {
+        val serial = connectedUsbSerial
+        return if (serial.isNullOrBlank()) null
+        else com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity(serial)
+    }
+
+    override suspend fun validateRecoveredIdentity(
+        expected: com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity
+    ): Boolean {
+        if (!expected.isReliable) return false
+        val device = connectedUsbDevice ?: return false
+        val current = readUsbSerialIfPermitted(device)
+        return !current.isNullOrBlank() && current == expected.anchor
+    }
+
+    /**
+     * Non-interactive prerequisite (R14): recovery proceeds only with EXISTING USB permission; a
+     * missing permission is Denied so the privilege-grant fallback (grantUsbDevicePermission) is never
+     * entered during recovery.
+     */
+    override fun evaluateRecoveryPrerequisite():
+        com.sunmi.tapro.taplink.communication.interfaces.recovery.RecoveryPrereqResult =
+        UsbRecoveryPrerequisites.select(usbManager, connectedUsbDevice, connectedUsbSerial).result
+
 
     /**
      * Serial port data listener - hexadecimal version
      * Uses HexFrameBuffer for data processing
      */
-    private val serialInputOutputListener = object : SerialInputOutputManager.Listener {
+    private fun isCurrentSerialSession(port: UsbSerialPort?, callback: ConnectionCallback?): Boolean =
+        usbSerialPort === port && currentConnectionCallback === callback
+
+    private fun createSerialInputOutputListener(port: UsbSerialPort, callback: ConnectionCallback?) =
+        object : SerialInputOutputManager.Listener {
         override fun onNewData(data: ByteArray?) {
-            if (data != null && data.isNotEmpty()) {
+            if (data != null && data.isNotEmpty() && isCurrentSerialSession(port, callback)) {
                 LogUtil.d(TAG, "RS232 raw chunk (${data.size} bytes)")
-                feedIncomingWithHandshakeSeparation(data)
+                synchronized(handshakeStreamLock) {
+                    if (isCurrentSerialSession(port, callback)) feedIncomingWithHandshakeSeparation(data)
+                }
             }
         }
 
         override fun onRunError(exception: Exception?) {
+            if (!isCurrentSerialSession(port, callback)) return
             LogUtil.e(TAG, "Serial hex IO error (read/thread): ${exception?.message}")
             LogUtil.e(TAG, "SerialInputOutputManager.onRunError — USB detach or serial close often surfaces here")
             exception?.printStackTrace()
 
-            notifySerialLinkLost("Serial IO error: ${exception?.message ?: "onRunError"}")
+            notifySerialLinkLost("Serial IO error: ${exception?.message ?: "onRunError"}",
+                expectedPort = port, expectedCallback = callback)
         }
     }
 
@@ -767,8 +905,11 @@ open class SerialServiceKernel(
      */
     private fun notifySerialLinkLost(
         detail: String,
-        errorCode: String = InnerErrorCode.E232.code
+        errorCode: String = InnerErrorCode.E232.code,
+        expectedPort: UsbSerialPort? = usbSerialPort,
+        expectedCallback: ConnectionCallback? = currentConnectionCallback
     ) {
+        if (!isCurrentSerialSession(expectedPort, expectedCallback)) return
         if (awaitingPeerHandshake) {
             failPeerHandshakeAwait(detail)
             return
@@ -779,7 +920,7 @@ open class SerialServiceKernel(
         stopSerialLinkWatchdog()
         stopRs232HandshakeKeepalive()
         LogUtil.w(TAG, "Serial link lost: $detail")
-        val cb = currentConnectionCallback
+        val cb = expectedCallback
         if (cb != null) {
             handleConnectionError(detail, cb, errorCode)
         } else {
@@ -788,6 +929,8 @@ open class SerialServiceKernel(
     }
 
     private fun startSerialLinkWatchdog() {
+        val port = usbSerialPort ?: return
+        val callback = currentConnectionCallback
         stopSerialLinkWatchdog()
         serialLinkWatchdogJob = scope.launch {
             LogUtil.d(
@@ -797,12 +940,12 @@ open class SerialServiceKernel(
             try {
                 while (isActive) {
                     delay(SERIAL_LINK_CHECK_INTERVAL_MS)
-                    if (currentInnerConnectionStatus != InnerConnectionStatus.CONNECTED) break
+                    if (!isCurrentSerialSession(port, callback) || currentInnerConnectionStatus != InnerConnectionStatus.CONNECTED) break
                     if (!isUsbSerialDeviceStillAttached()) {
                         LogUtil.w(TAG, "Serial watchdog: USB serial device no longer listed by UsbManager (likely detached)")
                         notifySerialLinkLost(
                             "USB serial device detached (link watchdog)",
-                            InnerErrorCode.E213.code
+                            InnerErrorCode.E213.code, port, callback
                         )
                         break
                     }
@@ -937,23 +1080,29 @@ open class SerialServiceKernel(
     }
 
     private fun scheduleHandshakeAckSend() {
+        val port = usbSerialPort ?: return
+        val callback = currentConnectionCallback
         scope.launch {
             try {
                 withSendLock {
-                    if (!canSendHandshakeAck()) return@withSendLock
-                    val port = usbSerialPort ?: return@withSendLock
+                    if (!isCurrentSerialSession(port, callback) || !canSendHandshakeAck()) return@withSendLock
                     val ack = VspHandshake.ACK.toByteArray(Charsets.UTF_8)
                     port.write(ack, 1000)
                     LogUtil.d(TAG, "RS232 handshake ACK sent (peer REQ)")
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 LogUtil.e(TAG, "RS232 handshake ACK failed: ${e.message}")
-                notifySerialLinkLost("RS232 handshake ACK failed: ${e.message}")
+                notifySerialLinkLost("RS232 handshake ACK failed: ${e.message}",
+                    expectedPort = port, expectedCallback = callback)
             }
         }
     }
 
     private fun startRs232HandshakeKeepalive() {
+        val port = usbSerialPort ?: return
+        val callback = currentConnectionCallback
         stopRs232HandshakeKeepalive()
         if (!enableRs232HandshakeKeepalive()) {
             LogUtil.d(TAG, "RS232 handshake keepalive disabled by subclass")
@@ -969,17 +1118,20 @@ open class SerialServiceKernel(
         if (sendReq) {
             serialHandshakeSendJob = scope.launch {
                 try {
-                    while (isActive && currentInnerConnectionStatus == InnerConnectionStatus.CONNECTED) {
+                    while (isActive && isCurrentSerialSession(port, callback) && currentInnerConnectionStatus == InnerConnectionStatus.CONNECTED) {
                         delay(RS232_HSK_REQ_INTERVAL_MS)
-                        if (currentInnerConnectionStatus != InnerConnectionStatus.CONNECTED) break
+                        if (!isCurrentSerialSession(port, callback) || currentInnerConnectionStatus != InnerConnectionStatus.CONNECTED) break
                         try {
                             withSendLock {
-                                val port = usbSerialPort ?: return@withSendLock
+                                if (!isCurrentSerialSession(port, callback)) return@withSendLock
                                 port.write(VspHandshake.REQ.toByteArray(Charsets.UTF_8), 2000)
                             }
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             LogUtil.e(TAG, "RS232 handshake REQ send failed: ${e.message}")
-                            notifySerialLinkLost("RS232 handshake REQ failed: ${e.message}")
+                            notifySerialLinkLost("RS232 handshake REQ failed: ${e.message}",
+                                expectedPort = port, expectedCallback = callback)
                             break
                         }
                     }
@@ -992,9 +1144,9 @@ open class SerialServiceKernel(
         if (watchSilence) {
             serialHandshakeSilenceJob = scope.launch {
                 try {
-                    while (isActive && currentInnerConnectionStatus == InnerConnectionStatus.CONNECTED) {
+                    while (isActive && isCurrentSerialSession(port, callback) && currentInnerConnectionStatus == InnerConnectionStatus.CONNECTED) {
                         delay(RS232_HSK_SILENCE_CHECK_MS)
-                        if (currentInnerConnectionStatus != InnerConnectionStatus.CONNECTED) break
+                        if (!isCurrentSerialSession(port, callback) || currentInnerConnectionStatus != InnerConnectionStatus.CONNECTED) break
                         if (!peerHandshakeEverSeen) continue
                         val silent =
                             System.currentTimeMillis() - lastPeerHandshakeActivityMillis > RS232_HSK_PEER_SILENCE_MS
@@ -1002,7 +1154,7 @@ open class SerialServiceKernel(
                             LogUtil.w(TAG, "RS232 peer silent (no handshake or payload) for ${RS232_HSK_PEER_SILENCE_MS}ms")
                             notifySerialLinkLost(
                                 "RS232 peer silent (no REQ/ACK or application data — far end may be unplugged)",
-                                InnerErrorCode.E213.code
+                                InnerErrorCode.E213.code, port, callback
                             )
                             break
                         }
@@ -1031,7 +1183,7 @@ open class SerialServiceKernel(
             val uri = android.net.Uri.parse(protocol)
             uri.getQueryParameter("device")
         } catch (e: Exception) {
-            LogUtil.w(TAG, "Failed to extract device name from protocol: $protocol")
+            LogUtil.w(TAG, "Failed to extract device name from protocol (${protocol.length} char(s))")
             null
         }
     }
@@ -1138,6 +1290,7 @@ open class SerialServiceKernel(
         if (!isReceiverRegistered) {
             try {
                 val intentFilter = IntentFilter(permissionAction)
+                intentFilter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
                 ContextCompat.registerReceiver(
                     context,
                     permissionReceiver,

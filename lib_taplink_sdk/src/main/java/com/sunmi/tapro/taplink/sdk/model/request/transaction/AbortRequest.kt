@@ -13,12 +13,49 @@ package com.sunmi.tapro.taplink.sdk.model.request.transaction
  * @author Tapro Team
  * @since 2025-01-XX
  */
-data class AbortRequest(
+class AbortRequest(
     val originalTransactionRequestId: String? = null,
     val description: String? = null,
     val attach: String? = null,
     val requestTimeout: Long? = null
 ) : BaseTransactionRequest() {
+
+    /** Copies business fields while retaining this request's local destination. */
+    fun copy(
+        originalTransactionRequestId: String? = this.originalTransactionRequestId,
+        description: String? = this.description,
+        attach: String? = this.attach,
+        requestTimeout: Long? = this.requestTimeout
+    ): AbortRequest = copyRouteTo(AbortRequest(
+        originalTransactionRequestId, description, attach, requestTimeout
+    ))
+
+    // Preserve the published value and destructuring operations.
+    operator fun component1(): String? = originalTransactionRequestId
+    operator fun component2(): String? = description
+    operator fun component3(): String? = attach
+    operator fun component4(): Long? = requestTimeout
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is AbortRequest) return false
+        return originalTransactionRequestId == other.originalTransactionRequestId &&
+            description == other.description &&
+            attach == other.attach &&
+            requestTimeout == other.requestTimeout
+    }
+
+    override fun hashCode(): Int {
+        var result = (originalTransactionRequestId?.hashCode() ?: 0)
+        result = 31 * result + (description?.hashCode() ?: 0)
+        result = 31 * result + (attach?.hashCode() ?: 0)
+        result = 31 * result + (requestTimeout?.hashCode() ?: 0)
+        return result
+    }
+
+    override fun toString(): String =
+        "AbortRequest(originalTransactionRequestId=$originalTransactionRequestId, description=$description, attach=$attach, requestTimeout=$requestTimeout)"
+
 
     init {
         require(originalTransactionRequestId != null) {
@@ -54,6 +91,10 @@ data class AbortRequest(
      * AbortRequest Builder
      */
     class Builder {
+        private var terminalSn: String? = null
+        /** Select a terminal; null uses the last successfully connected terminal. */
+        internal fun setTerminalSn(value: String?): Builder = apply { terminalSn = value }
+
         private var originalTransactionRequestId: String? = null
         private var description: String? = null
         private var attach: String? = null
@@ -109,6 +150,7 @@ data class AbortRequest(
                 throw TransactionRequestValidationException(validationResult.errors)
             }
 
+            request.bindTerminalSn(terminalSn)
             return request
         }
     }

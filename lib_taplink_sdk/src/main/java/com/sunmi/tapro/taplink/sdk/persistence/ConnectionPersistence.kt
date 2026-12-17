@@ -348,12 +348,14 @@ class ConnectionPersistence(context: Context) {
         }
 
         enumValueOrNull<AppToAppMode>(source.optNullableString("appToAppMode"))
+            ?.takeIf { it == AppToAppMode.CUSTOM }
             ?.let(config::setAppToAppMode)
         source.optNullableString("host")?.let(config::setHost)
         if (source.has("port") && !source.isNull("port")) config.setPort(source.getInt("port"))
         if (source.has("connectionTimeout")) {
             config.setConnectionTimeout(source.getInt("connectionTimeout"))
         }
+        config.setSessionControlEnabled(source.optBoolean("sessionControlEnabled", false))
         if (source.has("autoReconnect")) config.setAutoReconnect(source.getBoolean("autoReconnect"))
         config.setRetryPolicy(
             source.optInt("maxRetryCount", config.maxRetryCount),

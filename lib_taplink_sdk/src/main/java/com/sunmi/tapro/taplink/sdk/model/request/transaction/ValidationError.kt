@@ -30,6 +30,14 @@ sealed class ValidationError(val message: String) {
     object TipConfigEmptySuggestionValues : ValidationError("tipConfig.suggestions.values must not be empty")
     object TipConfigNegativeSuggestionValues : ValidationError("tipConfig.suggestions.values must contain only non-negative values")
 
+    // Surcharge rate configuration validation errors
+    object SurchargeConfigConflict :
+        ValidationError("surchargeConfig cannot be used when amount.surchargeAmount is set")
+    object SurchargeConfigNotSale : ValidationError("surchargeConfig is only supported for SALE")
+    object MissingSurchargeRate :
+        ValidationError("surchargeConfig.surchargeRate is required when useHostConfig is false")
+    object InvalidSurchargeRate : ValidationError("surchargeConfig.surchargeRate must be greater than 0")
+
     // Signature configuration validation errors
     object MissingSignatureEntryLocation :
         ValidationError("signatureConfig.entryLocation is required when useHostConfig is false")

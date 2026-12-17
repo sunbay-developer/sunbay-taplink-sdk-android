@@ -303,6 +303,4 @@ interface TaplinkApi {
      * result or a [com.sunmi.tapro.taplink.sdk.error.PaymentError] on failure
      */
     fun getTerminalInfo(callback: TerminalInfoCallback)
-
-
 }

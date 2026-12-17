@@ -12,6 +12,8 @@ import com.sunmi.tapro.taplink.communication.lan.model.ServiceInfo
 import com.sunmi.tapro.taplink.communication.protocol.ProtocolParseResult
 import com.sunmi.tapro.taplink.communication.util.LogUtil
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
@@ -49,8 +51,93 @@ class LanClientKernel(
     @Volatile
     private var connectionOptions = LanConnectionOptions()
 
+    @Volatile var controlFailure: String? = null
+        private set
+    @Volatile var revokedReason: String? = null
+        private set
+    private var connectAttemptSeq = 0L
+    private var lastGrant: com.sunmi.tapro.taplink.communication.lan.session.LanControlMessage? = null
+    @Volatile var controlObserver: ((com.sunmi.tapro.taplink.communication.lan.session.LanControlMessage) -> Unit)? = null
+    @Volatile var stateReceivedAtMs: Long = 0L
+        private set
+    private data class StateQuery(val id: String, val deadline: Long)
+    private val pendingStateQuery = java.util.concurrent.atomic.AtomicReference<StateQuery?>()
+    fun sendControl(message: com.sunmi.tapro.taplink.communication.lan.session.LanControlMessage): Boolean {
+        if (message.type != "STATE_QUERY") return connectionManager.sendControl(message)
+        val query = StateQuery(requireNotNull(message.operationId), android.os.SystemClock.elapsedRealtime() + 10_000)
+        pendingStateQuery.set(query)
+        return connectionManager.sendControl(message).also { sent ->
+            if (!sent) pendingStateQuery.compareAndSet(query, null)
+        }
+    }
+    @Volatile var verifiedControl: com.sunmi.tapro.taplink.communication.lan.session.LanControlMessage? = null
+        private set
+    @Volatile var latestControlState: com.sunmi.tapro.taplink.communication.lan.session.LanControlMessage? = null
+        private set
+
     fun configureConnectionOptions(options: LanConnectionOptions) {
+        controlFailure = null
+        revokedReason = null
         connectionOptions = options
+        connectionManager.configureControl(
+            request = {
+                val previous = lastGrant
+                val original = options.recoveryRequest?.invoke()
+                com.sunmi.tapro.taplink.communication.lan.session.LanControlMessage(
+                    type = "CONNECT", operationId = java.util.UUID.randomUUID().toString(),
+                    terminalSn = previous?.terminalSn ?: targetServiceSerial,
+                    intent = if (previous == null) "EXPLICIT" else if (original != null) "RECOVER" else if (options.connectionIntent == "RECOVER") "QUICK" else options.connectionIntent,
+                    attemptSeq = ++connectAttemptSeq, resumeHostInstanceId = previous?.hostInstanceId,
+                    resumeOwnerEpoch = previous?.ownerEpoch, resumeRequest = original)
+            },
+            listener = object : ConnectionManager.ControlListener {
+                override fun onReady(message: com.sunmi.tapro.taplink.communication.lan.session.LanControlMessage?) {
+                    pendingStateQuery.set(null)
+                    verifiedControl = message
+                    if (message != null) lastGrant = message
+                    latestControlState = message
+                    stateReceivedAtMs = android.os.SystemClock.elapsedRealtime()
+                }
+                override fun onControl(message: com.sunmi.tapro.taplink.communication.lan.session.LanControlMessage) {
+                    val owner = verifiedControl ?: return
+                    if (message.terminalSn != owner.terminalSn || message.hostInstanceId != owner.hostInstanceId) return
+                    val rejection = message.type == "STATE_RESULT" && message.result == "REJECTED"
+                    if (!rejection && (message.ownerEpoch != owner.ownerEpoch || message.connectionId != owner.connectionId)) return
+                    if (message.type == "STATE_RESULT") {
+                        val query = pendingStateQuery.get() ?: return
+                        if (message.operationId != query.id || !pendingStateQuery.compareAndSet(query, null) ||
+                            android.os.SystemClock.elapsedRealtime() >= query.deadline) return
+                    }
+                    if (message.type == "REVOKED") {
+                        val reason = message.reason ?: "TAKEN_OVER"
+                        revokedReason = reason
+                        pendingStateQuery.set(null)
+                        verifiedControl = null
+                        latestControlState = null
+                        lastGrant = null
+                        stopServiceDiscovery()
+                        connectionManager.revoke(reason)
+                        return
+                    }
+                    val cached = latestControlState
+                    val revision = message.stateSeq ?: -1
+                    val newer = revision > (cached?.stateSeq ?: -1)
+                    val confirmsCurrent = revision == cached?.stateSeq && message.canAcceptTransaction == cached.canAcceptTransaction &&
+                        message.networkStatus == cached.networkStatus
+                    if ((message.type == "STATE" && newer) ||
+                        (message.type == "STATE_RESULT" && message.result == "OK" && (newer || confirmsCurrent))) {
+                        latestControlState = message
+                        stateReceivedAtMs = android.os.SystemClock.elapsedRealtime()
+                    }
+                    controlObserver?.invoke(message)
+                }
+                override fun onFailure(reason: String, message: com.sunmi.tapro.taplink.communication.lan.session.LanControlMessage?) {
+                    controlFailure = reason
+                    verifiedControl = null
+                    latestControlState = null
+                }
+            }
+        )
         if (!options.enableServiceMonitoring) {
             stopServiceDiscovery()
         }
@@ -156,6 +243,64 @@ class LanClientKernel(
                 currentStatus == InnerConnectionStatus.WAITING_CONNECT
             return isActualEndpoint && (isWebSocketConnected || isConnecting)
         }
+
+        /**
+         * Pure decision for recovery identity validation
+         * (SPEC-ESTABLISHED-RECOVERY-001 R8 / §AC8, SCR-LAN-RECOVERY-IDENTITY-TIMING-001).
+         *
+         * Primary path: when the live mDNS-bound serial is ready, it IS the identity anchor, so
+         * compare it to [expected] exactly as before.
+         *
+         * Fallback path (ONLY when [liveSerial] is null/blank because established recovery's
+         * CleanupResources cleared targetServiceSerial and async mDNS has not rebound it yet):
+         * confirm identity against a STABLE serial source instead of the cleared/async-rebound
+         * live field. The fallback requires ALL of:
+         *   1. the WebSocket is actually connected ([webSocketConnected]);
+         *   2. the connected endpoint ([connectedHost]:[connectedPort]) is known; and
+         *   3. that exact endpoint resolves — via the resolved mDNS services store
+         *      ([discoveredServices]) — to a serial equal to [expected].anchor.
+         *
+         * SECURITY RED LINE (R8 / SRC-6 / §AC8): the fallback NEVER passes on host:port match
+         * alone. If no serial evidence equal to the original SN can be obtained for the connected
+         * endpoint, it still returns false (fail-closed), so another terminal that took the same
+         * IP after the original restarted can never be silently attached.
+         *
+         * @param expected trusted identity anchor captured at first connect.
+         * @param liveSerial current live targetServiceSerial (may be cleared/not-ready in recovery).
+         * @param webSocketConnected whether the live WebSocket is actually connected.
+         * @param connectedHost host of the endpoint the live socket is connected to (currentUri).
+         * @param connectedPort port of the endpoint the live socket is connected to (currentUri).
+         * @param discoveredServices resolved mDNS services (stable; independent of targetServiceSerial).
+         */
+        internal fun resolveRecoveredIdentity(
+            expected: com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity,
+            liveSerial: String?,
+            webSocketConnected: Boolean,
+            connectedHost: String?,
+            connectedPort: Int?,
+            discoveredServices: List<ServiceInfo>
+        ): Boolean {
+            if (!expected.isReliable) return false
+
+            // Primary path: live serial is ready -> it is the identity anchor.
+            if (!liveSerial.isNullOrBlank()) return liveSerial == expected.anchor
+
+            // Fallback path: live serial not ready (recovery cleanup + async mDNS rebind race).
+            // Require a live socket connected to a known endpoint before trusting any address.
+            if (!webSocketConnected) return false
+            if (connectedHost.isNullOrBlank() || connectedPort == null || connectedPort <= 0) return false
+
+            // Obtain serial evidence for the ACTUAL connected endpoint from the stable resolved
+            // mDNS store. host:port alone is never enough — a matching service must carry a
+            // parseable serial, and that serial must equal the original SN.
+            val endpointSerial = discoveredServices
+                .asSequence()
+                .filter { it.host == connectedHost && it.port == connectedPort }
+                .mapNotNull { parseServiceSerial(it.name) }
+                .firstOrNull()
+
+            return !endpointSerial.isNullOrBlank() && endpointSerial == expected.anchor
+        }
     }
 
     override fun getTag(): String = TAG
@@ -245,6 +390,48 @@ class LanClientKernel(
      */
     fun getTargetServiceSerial(): String? = targetServiceSerial
 
+    // SPEC-ESTABLISHED-RECOVERY-001 R8/R14 — LAN recovery identity + non-interactive prerequisite.
+
+    /** The mDNS-bound serial is the reliable LAN terminal identity anchor (R8). */
+    override fun captureTerminalIdentity():
+        com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity? {
+        val serial = targetServiceSerial
+        return if (serial.isNullOrBlank()) null
+        else com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity(serial)
+    }
+
+    /**
+     * Recovery succeeds only when the rebuilt link is confirmed to be the SAME terminal (R8).
+     *
+     * The live mDNS-bound serial is the primary anchor. During established recovery, however,
+     * CleanupResources clears targetServiceSerial and async mDNS re-discovery rebinds it only
+     * later; the recovery-coordinator thread can read it while still null. To avoid mis-killing a
+     * reconnect to the ORIGINAL terminal as E213, a fallback confirms identity from the stable
+     * resolved mDNS store for the endpoint the live socket is actually connected to.
+     *
+     * Security red line (SCR-LAN-RECOVERY-IDENTITY-TIMING-001 / R8 / SRC-6 / §AC8): the fallback
+     * never trusts host:port alone — it must obtain a serial equal to the original SN, otherwise it
+     * fails closed. A missing/absent anchor also fails closed. See [resolveRecoveredIdentity].
+     */
+    override suspend fun validateRecoveredIdentity(
+        expected: com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity
+    ): Boolean {
+        val uri = currentUri
+        return resolveRecoveredIdentity(
+            expected = expected,
+            liveSerial = targetServiceSerial,
+            webSocketConnected = isWebSocketConnected(),
+            connectedHost = uri?.host,
+            connectedPort = uri?.port,
+            discoveredServices = serviceDiscoveryManager.getDiscoveredServices()
+        )
+    }
+
+    /** LAN needs no USB permission; existing authority is always usable for a silent rebuild (R14). */
+    override fun evaluateRecoveryPrerequisite():
+        com.sunmi.tapro.taplink.communication.interfaces.recovery.RecoveryPrereqResult =
+        com.sunmi.tapro.taplink.communication.interfaces.recovery.RecoveryPrereqResult.Available
+
     private fun serviceSerial(serviceName: String): String? = parseServiceSerial(serviceName)
 
     private fun isTargetService(service: ServiceInfo): Boolean {
@@ -297,6 +484,19 @@ class LanClientKernel(
      * Service discovery manager
      */
     private val serviceDiscoveryManager = ServiceDiscoveryManager(context)
+
+    private var discoverServices: suspend ((ServiceInfo) -> Boolean) -> List<ServiceInfo> = { stopWhen ->
+        serviceDiscoveryManager.discoverServices(serviceType = NSD_SERVICE_TYPE, stopWhen = stopWhen)
+    }
+
+    internal constructor(
+        appId: String,
+        appSecretKey: String,
+        context: Context,
+        discoverServices: suspend ((ServiceInfo) -> Boolean) -> List<ServiceInfo>
+    ) : this(appId, appSecretKey, context) {
+        this.discoverServices = discoverServices
+    }
 
     // ==================== State Management ====================
 
@@ -364,9 +564,11 @@ class LanClientKernel(
         if (!lockAcquired) {
             val currentOp = currentOperation
             LogUtil.w(TAG, "Another operation is in progress: $currentOp, rejecting $operationType after lock timeout")
-            callback.onDisconnected(
-                InnerErrorCode.E241.code,
-                "Another connection operation is in progress: $currentOp"
+            currentCoroutineContext().ensureActive()
+            handleConnectionError(
+                "Another connection operation is in progress: $currentOp",
+                callback,
+                InnerErrorCode.E241.code
             )
             return
         }
@@ -392,8 +594,12 @@ class LanClientKernel(
         } catch (e: Exception) {
             LogUtil.e(TAG, "Error in $operationType operation: ${e.message}")
 
-            // Notify error: use base class's notifyConnectionError()
-            notifyConnectionError("Operation failed: ${e.message}", InnerErrorCode.E241)
+            currentCoroutineContext().ensureActive()
+            if (isOperationValid(operationId) && !isWebSocketConnected()) {
+                currentOperationId = null
+                // Use the captured callback: a cancelled attempt cannot fail its successor.
+                handleConnectionError("${InnerErrorCode.E241.description}:Operation failed: ${e.message}", callback, InnerErrorCode.E241.code)
+            }
 
         } finally {
             // Note: Do not clear currentOperationId here, because connection success callback may be triggered asynchronously after finally
@@ -480,7 +686,7 @@ class LanClientKernel(
             executeConnectionOperation("CONNECT", connectionCallback) { operationId ->
                 try {
                     val lanResult = parseResult as ProtocolParseResult.LanProtocol
-                    LogUtil.d(TAG, "Performing LAN connection to: ${lanResult.ip}:${lanResult.port} ($operationId)")
+                    LogUtil.i(TAG, "Performing LAN connection to: ${lanResult.ip}:${lanResult.port} ($operationId)")
 
                     // Note: Do not check isOperationValid here, because mutex already protects operation mutex
                     // Normally there won't be multiple operations simultaneously
@@ -501,7 +707,13 @@ class LanClientKernel(
                     // Note: Do not check isOperationValid here, because mutex already protects operation mutex
 
                     // Try direct connection
-                    val result = connectionManager.connect(uri)
+                    val options = connectionOptions
+                    val result = connectionManager.connect(
+                        uri,
+                        deferHandshakeFailureCallbacks = options.allowServiceDiscoveryFallback &&
+                            options.deferHandshakeFailureCallbacks
+                    )
+                    currentCoroutineContext().ensureActive()
                     when (result) {
                         is ConnectionManager.ConnectionResult.Success -> {
                             LogUtil.d(TAG, "Direct connection successful ($operationId)")
@@ -586,10 +798,9 @@ class LanClientKernel(
                 }
 
                 // Try service discovery
-                val services = serviceDiscoveryManager.discoverServices(
-                    serviceType = NSD_SERVICE_TYPE,
-                    stopWhen = { service -> service.isValid() && isTargetService(service) }
-                )
+                val services = discoverServices { service -> service.isValid() && isTargetService(service) }
+                currentCoroutineContext().ensureActive()
+                if (!isOperationValid(operationId)) return
 
                 if (services.isNotEmpty()) {
                     LogUtil.d(TAG, "Found ${services.size} services for operation: $operationId (attempt ${retryCount + 1})")
@@ -654,8 +865,38 @@ class LanClientKernel(
                             throw Exception("No valid services found after ${SERVICE_DISCOVERY_MAX_RETRIES + 1} attempts")
                         }
                     } else {
-                        // Upper layer notified, but decided not to reconnect, service discovery completed
-                        LogUtil.d(TAG, "Service discovery completed, upper layer will handle connection ($operationId)")
+                        // Every discovered target was declined by the upper layer this round.
+                        // "Upper layer declined a single service" is NOT the same as "the recovery
+                        // handoff failed": per SPEC-LAN-RECOVERY-001 R3 we must converge within the
+                        // existing bounded discovery budget and only report a single terminal error
+                        // once that budget is exhausted — never a one-shot non-retryable abort (which
+                        // a message containing "invalid" would trigger via
+                        // isRetryableServiceDiscoveryError), and never a bare return that would leave
+                        // the attempt silently stuck in CONNECTING (SPEC §4).
+                        if (connectionOptions.deferHandshakeFailureCallbacks) {
+                            if (retryCount < SERVICE_DISCOVERY_MAX_RETRIES) {
+                                LogUtil.d(
+                                    TAG,
+                                    "All discovered targets declined by upper layer; retrying within recovery budget (attempt ${retryCount + 1}/${SERVICE_DISCOVERY_MAX_RETRIES + 1}) ($operationId)"
+                                )
+                                lastException =
+                                    Exception("Recovery handoff declined by upper layer (attempt ${retryCount + 1})")
+                                retryCount++
+                                continue
+                            }
+                            // Budget exhausted: report one terminal failure. The message deliberately
+                            // omits "invalid"/"cancelled" and the "service discovery" substring so it is
+                            // neither classified as a non-retryable abort nor as a mid-budget retryable
+                            // error; at exhausted budget the catch block throws it as the final outcome.
+                            LogUtil.e(
+                                TAG,
+                                "Recovery handoff exhausted: no accepted target after ${SERVICE_DISCOVERY_MAX_RETRIES + 1} attempts ($operationId)"
+                            )
+                            throw Exception(
+                                "Recovery handoff exhausted: no accepted target after ${SERVICE_DISCOVERY_MAX_RETRIES + 1} attempts"
+                            )
+                        }
+                        // Fast transaction recovery retains its immediate error callback path.
                         return
                     }
                 } else {
@@ -797,6 +1038,9 @@ class LanClientKernel(
     }
 
     override fun performDisconnect() {
+        pendingStateQuery.set(null)
+        verifiedControl = null
+        latestControlState = null
         try {
             LogUtil.d(TAG, "Performing LAN disconnect")
 
@@ -835,7 +1079,7 @@ class LanClientKernel(
                 updateStatus(InnerConnectionStatus.CONNECTED)
 
                 launchInScope {
-                    LogUtil.d(TAG, "LAN connection established")
+                    LogUtil.i(TAG, "LAN connection established")
 
                     // If the endpoint we just connected to is a *different* address than the one we
                     // previously bound our discovery identity to, the user reconnected to another
@@ -885,7 +1129,11 @@ class LanClientKernel(
 
                     // Unified connection success notification outlet: only use base class's notifyConnectionSuccess()
                     // Directly use base class's currentConnectionCallback, no need for additional callback manager
-                    val connectionData = mapOf("uri" to currentUri?.toString())
+                    val connectionData = mapOf(
+                        "uri" to currentUri?.toString(),
+                        "deviceId" to verifiedControl?.terminalSn,
+                        "taproVersion" to verifiedControl?.taproVersion
+                    )
                     val operationIdToClear = currentOperationId
 
                     // Clear current operation ID
@@ -900,7 +1148,7 @@ class LanClientKernel(
 
             override fun onDisconnected(code: Int, reason: String, remote: Boolean) {
                 launchInScope {
-                    LogUtil.d(
+                    LogUtil.i(
                         TAG,
                         "LAN connection closed: code=$code, reason=$reason, remote=$remote, isManual=$isManualDisconnect"
                     )
@@ -910,15 +1158,16 @@ class LanClientKernel(
                     // normal close / abnormal network close (e.g. 1006) instead of always
                     // reporting a generic E213, which previously masked the real disconnect
                     // reason and broke auto-reconnect classification.
-                    val disconnectCode = if (isManualDisconnect) {
-                        "MANUAL_DISCONNECT"
-                    } else {
-                        code.toString()
+                    val revoked = revokedReason
+                    val disconnectCode = when {
+                        revoked != null -> InnerErrorCode.E213.code
+                        isManualDisconnect -> "MANUAL_DISCONNECT"
+                        else -> code.toString()
                     }
-                    val disconnectMessage = if (isManualDisconnect) {
-                        "${InnerErrorCode.E213.description}:Manual disconnect, $reason($code)"
-                    } else {
-                        "${InnerErrorCode.E213.description}:Passive disconnect, $reason($code)"
+                    val disconnectMessage = when {
+                        revoked != null -> "${InnerErrorCode.E213.description}:$revoked"
+                        isManualDisconnect -> "${InnerErrorCode.E213.description}:Manual disconnect, $reason($code)"
+                        else -> "${InnerErrorCode.E213.description}:Passive disconnect, $reason($code)"
                     }
 
                     val wasManual = isManualDisconnect
@@ -934,7 +1183,7 @@ class LanClientKernel(
                     hasEstablishedConnection = false
 
                     // Determine if it's a connection error
-                    val isError = code == 1006 || code >= 1002
+                    val isError = revoked == null && (code == 1006 || code >= 1002)
 
                     // Safely update status
                     if (isError) {
@@ -948,7 +1197,7 @@ class LanClientKernel(
 
                     // If not manual disconnect, and currently has connection callback, start service monitoring
                     // Use base class's currentConnectionCallback to determine if there's a pending connection
-                    if (connectionOptions.enableServiceMonitoring && !wasManual && currentConnectionCallback != null) {
+                    if (revoked == null && connectionOptions.enableServiceMonitoring && !wasManual && currentConnectionCallback != null) {
                         LogUtil.d(TAG, "Passive disconnect detected, starting service monitoring")
                         if (!isServiceMonitoring) {
                             startServiceMonitoring()

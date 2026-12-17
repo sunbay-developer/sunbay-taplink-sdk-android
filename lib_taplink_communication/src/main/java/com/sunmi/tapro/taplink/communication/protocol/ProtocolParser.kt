@@ -134,7 +134,7 @@ object ProtocolParser {
 
             return ProtocolParseResult.LocalProtocol(packageName, action)
         } catch (e: Exception) {
-            LogUtil.e(TAG, "Failed to parse local protocol: $protocol\n${e.stackTraceToString()}")
+            LogUtil.e(TAG, "Failed to parse local protocol (${protocol.length} char(s)): ${e.javaClass.simpleName}")
             return ProtocolParseResult.Error("Failed to parse local protocol: ${e.message}")
         }
     }
@@ -175,7 +175,7 @@ object ProtocolParser {
             // lan:// always maps to non-TLS (secure = false)
             return ProtocolParseResult.LanProtocol(host, port, secure = false)
         } catch (e: Exception) {
-            LogUtil.e(TAG, "Failed to parse lan:// protocol: $protocol\n${e.stackTraceToString()}")
+            LogUtil.e(TAG, "Failed to parse lan:// protocol (${protocol.length} char(s)): ${e.javaClass.simpleName}")
             return ProtocolParseResult.Error("Failed to parse lan:// protocol: ${e.message}")
         }
     }
@@ -225,7 +225,7 @@ object ProtocolParser {
 
             return ProtocolParseResult.LanProtocol(ip, port, secure)
         } catch (e: Exception) {
-            LogUtil.e(TAG, "Failed to parse lan protocol: $protocol\n${e.stackTraceToString()}")
+            LogUtil.e(TAG, "Failed to parse lan protocol (${protocol.length} char(s)): ${e.javaClass.simpleName}")
             return ProtocolParseResult.Error("Failed to parse lan protocol: ${e.message}")
         }
     }
@@ -271,7 +271,7 @@ object ProtocolParser {
 
             return ProtocolParseResult.VspProtocol(baudRate, dataBits, parity, stopBits)
         } catch (e: Exception) {
-            LogUtil.e(TAG, "Failed to parse vsp protocol: $protocol\n${e.stackTraceToString()}")
+            LogUtil.e(TAG, "Failed to parse vsp protocol (${protocol.length} char(s)): ${e.javaClass.simpleName}")
             return ProtocolParseResult.Error("Failed to parse vsp protocol: ${e.message}")
         }
     }
@@ -334,7 +334,7 @@ object ProtocolParser {
                 ProtocolParseResult.UsbProtocol(mode = UsbMode.HOST, deviceName = deviceIdentifier)
             }
         } catch (e: Exception) {
-            LogUtil.e(TAG, "Failed to parse usb protocol: $protocol\n${e.stackTraceToString()}")
+            LogUtil.e(TAG, "Failed to parse usb protocol (${protocol.length} char(s)): ${e.javaClass.simpleName}")
             return ProtocolParseResult.Error("Failed to parse usb protocol: ${e.message}")
         }
     }
@@ -387,7 +387,7 @@ object ProtocolParser {
 
             return ProtocolParseResult.SerialProtocol(baudRate, dataBits, parity, stopBits)
         } catch (e: Exception) {
-            LogUtil.e(TAG, "Failed to parse RS232 protocol: $protocol\n${e.stackTraceToString()}")
+            LogUtil.e(TAG, "Failed to parse RS232 protocol (${protocol.length} char(s)): ${e.javaClass.simpleName}")
             return ProtocolParseResult.Error("Failed to parse RS232 protocol: ${e.message}")
         }
     }

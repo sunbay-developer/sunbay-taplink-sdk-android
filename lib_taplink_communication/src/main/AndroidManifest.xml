@@ -39,6 +39,16 @@
                 android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
                 android:resource="@xml/taplink_usb_device_filter" />
         </activity>
+        <!--
+            Read-only SDK log provider for Tapro (SPEC-SDK-LOG-PULL-001 R8-R13, R17).
+            exported=true is required for cross-app access; access control is the getCallingPackage()
+            check inside the provider. No intent-filter, no URI permission grants, default process only.
+        -->
+        <provider
+            android:name="com.sunmi.tapro.taplink.communication.logstore.SdkLogProvider"
+            android:authorities="${applicationId}.taplink.sdklog"
+            android:exported="true"
+            android:grantUriPermissions="false" />
     </application>
 
 </manifest>

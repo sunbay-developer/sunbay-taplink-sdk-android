@@ -3,6 +3,7 @@ package com.sunmi.tapro.taplink.sdk.model.request.transaction
 import com.sunmi.tapro.taplink.sdk.enums.SignatureEntryLocation
 import com.sunmi.tapro.taplink.sdk.model.common.AmountInfo
 import com.sunmi.tapro.taplink.sdk.model.common.SignatureConfig
+import com.sunmi.tapro.taplink.sdk.model.common.SurchargeConfig
 import com.sunmi.tapro.taplink.sdk.model.common.TipConfig
 import java.math.BigDecimal
 
@@ -25,6 +26,10 @@ object TransactionRequestValidator {
     fun validateTransactionRequestId(transactionRequestId: String?): ValidationResult {
         return if (transactionRequestId.isNullOrBlank()) {
             ValidationResult.failure(ValidationError.MissingTransactionRequestId)
+        } else if (transactionRequestId.length > 32) {
+            ValidationResult.failure(
+                ValidationError.CustomError("transactionRequestId must not exceed 32 characters")
+            )
         } else {
             ValidationResult.success()
         }
@@ -114,6 +119,10 @@ object TransactionRequestValidator {
         }
     }
 
+    /** For Sale the adjustment policy can accompany an already collected tip. */
+    fun validateSaleTipConfig(tipAmount: BigDecimal?, tipConfig: TipConfig?): ValidationResult =
+        validateTipConfig(tipAmount, tipConfig?.takeUnless { it.isAdjustmentOnly })
+
     /**
      * Validate tip configuration and tip amount.
      * - tipAmount must be non-negative when present
@@ -149,6 +158,38 @@ object TransactionRequestValidator {
             if (suggestions.values.any { it < 0 }) {
                 return ValidationResult.failure(ValidationError.TipConfigNegativeSuggestionValues)
             }
+        }
+        return ValidationResult.success()
+    }
+
+    /**
+     * Validate the surcharge rate configuration (SPEC-SDK-SURCHARGE-RATE-001 R2/R3).
+     * Structure only: no rate cap is enforced here, Tapro is the authority for the limit.
+     *
+     * @param action Transaction action; only SALE may carry the configuration
+     * @param surchargeAmount amount.surchargeAmount; any non-null value (including 0) counts as sent
+     */
+    fun validateSurchargeConfig(
+        action: String?,
+        surchargeAmount: BigDecimal?,
+        surchargeConfig: SurchargeConfig?
+    ): ValidationResult {
+        if (surchargeConfig == null) {
+            return ValidationResult.success()
+        }
+        if (!"SALE".equals(action, ignoreCase = true)) {
+            return ValidationResult.failure(ValidationError.SurchargeConfigNotSale)
+        }
+        if (surchargeAmount != null) {
+            return ValidationResult.failure(ValidationError.SurchargeConfigConflict)
+        }
+        if (surchargeConfig.useHostConfig) {
+            return ValidationResult.success()
+        }
+        val rate = surchargeConfig.surchargeRate
+            ?: return ValidationResult.failure(ValidationError.MissingSurchargeRate)
+        if (rate.signum() <= 0) {
+            return ValidationResult.failure(ValidationError.InvalidSurchargeRate)
         }
         return ValidationResult.success()
     }

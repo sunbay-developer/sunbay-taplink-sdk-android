@@ -66,7 +66,7 @@ class ReconnectManager(
      * List of connection listeners waiting for reconnection
      * Used when user calls connect() with same config while reconnecting
      */
-    private val pendingReconnectionListeners = mutableListOf<ConnectionListener>()
+    private val pendingReconnectionListeners = java.util.Collections.synchronizedList(mutableListOf<ConnectionListener>())
 
     /**
      * Reconnection handler
@@ -113,7 +113,7 @@ class ReconnectManager(
         isReconnecting = false
         reconnectScheduled = false
         retryHandler.removeCallbacksAndMessages(null)
-        LogUtil.d(TAG, "Connection established, reset reconnect state")
+        LogUtil.i(TAG, "Connection established, reset reconnect state")
 
         // Save connection configuration for persistence
         if (lastConnectionConfig != null) {
@@ -155,9 +155,10 @@ class ReconnectManager(
             isReconnecting = true
             reconnectScheduled = true
             currentRetryCount++
-            LogUtil.d(
+            LogUtil.i(
                 TAG,
-                "Connection lost, attempting reconnect ($currentRetryCount/${lastConnectionConfig?.maxRetryCount ?: 3})"
+                "Connection lost, attempting reconnect ($currentRetryCount/${lastConnectionConfig?.maxRetryCount ?: 3}), " +
+                    "delayMs=${lastConnectionConfig?.retryDelayMs}"
             )
 
             // Notify listener of reconnection attempt. The listener passed to onDisconnected is
@@ -216,6 +217,16 @@ class ReconnectManager(
         notifyPendingListenersError(error)
     }
 
+    /** Drain a final LAN recovery failure without notifying before the SDK deduplicates observers. */
+    internal fun finishFailedReconnect(): List<ConnectionListener> {
+        isReconnecting = false
+        reconnectScheduled = false
+        retryHandler.removeCallbacksAndMessages(null)
+        return synchronized(pendingReconnectionListeners) {
+            pendingReconnectionListeners.toList().also { pendingReconnectionListeners.clear() }
+        }
+    }
+
     /**
      * Manual disconnect
      *
@@ -248,24 +259,15 @@ class ReconnectManager(
      * Use last saved connection configuration and listener for reconnection
      */
     private fun attemptReconnect() {
-        LogUtil.d(TAG, "Attempting to reconnect...")
+        LogUtil.i(TAG, "Attempting to reconnect: attempt=$currentRetryCount")
 
         val config = lastConnectionConfig
         val listener = lastConnectionListener
 
         if (listener != null) {
-            // Save current reconnection state
-            val savedRetryCount = currentRetryCount
-            val savedManualDisconnect = isManualDisconnect
-            val savedReconnecting = isReconnecting
-
-            // Reconnect
+            // Completion or cancellation may run synchronously inside the action.
+            // Its resulting state must survive after the action returns.
             reconnectAction(config, listener)
-
-            // Restore reconnection state (because reconnectAction might reset these values)
-            currentRetryCount = savedRetryCount
-            isManualDisconnect = savedManualDisconnect
-            isReconnecting = savedReconnecting
         } else {
             LogUtil.e(TAG, "Cannot reconnect: no listener available")
             isReconnecting = false
@@ -332,8 +334,9 @@ class ReconnectManager(
         }
 
         LogUtil.d(TAG, "Notifying ${pendingReconnectionListeners.size} pending listeners of connection success")
-        val listeners = pendingReconnectionListeners.toList()
-        pendingReconnectionListeners.clear()
+        val listeners = synchronized(pendingReconnectionListeners) {
+            pendingReconnectionListeners.toList().also { pendingReconnectionListeners.clear() }
+        }
 
         listeners.forEach { listener ->
             try {
@@ -355,8 +358,9 @@ class ReconnectManager(
         }
 
         LogUtil.d(TAG, "Notifying ${pendingReconnectionListeners.size} pending listeners of connection error")
-        val listeners = pendingReconnectionListeners.toList()
-        pendingReconnectionListeners.clear()
+        val listeners = synchronized(pendingReconnectionListeners) {
+            pendingReconnectionListeners.toList().also { pendingReconnectionListeners.clear() }
+        }
 
         listeners.forEach { listener ->
             try {

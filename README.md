@@ -1,12 +1,29 @@
 # Taplink SDK for Android
 
-[![Version](https://img.shields.io/badge/version-1.0.10-blue.svg)](https://github.com/sunbay-developer/taplink-sdk-android)
+[![Version](https://img.shields.io/badge/version-1.1.1-blue.svg)](https://github.com/sunbay-developer/sunbay-taplink-sdk-android)
 [![Min SDK](https://img.shields.io/badge/minSdk-24-green.svg)](https://developer.android.com/about/versions/android-7.0)
 [![Kotlin](https://img.shields.io/badge/kotlin-1.7.10-purple.svg)](https://kotlinlang.org/)
 
 Taplink SDK is a payment integration SDK provided by SUNBAY for Android POS applications. It enables developers to quickly integrate payment capabilities with support for multiple connection modes and comprehensive transaction APIs.
 
+> **[v1.1.1 on Maven Central](https://repo.maven.apache.org/maven2/com/sunmi/sunbay-taplink-sdk-android/1.1.1/)** · Released 2026-12-15.
+> See the [migration checklist for v1.1.0 users](RELEASE-NOTES.md#migrating-from-v110).
+
 **Integrating with an AI coding assistant?** Start with the [TapLink Integration Skill](https://github.com/sunbay-developer/sunbay-taplink-integration-skill) or follow the [installation steps below](#ai-assisted-integration).
+
+## SDK-managed version metadata
+
+Transaction requests automatically carry the TapLink SDK build version in `deviceInfo.sdkVersion`.
+Integrators do not configure this value. `DeviceInfo.sdkVersion` is read-only; legacy constructor
+and `copy` version inputs and deprecated `setSdkVersion` calls have no effect. Other device fields
+remain configurable; `appVersion` continues to identify the integrator app. `TaplinkConfig.version`
+retains its existing envelope-version behavior and does not override collected SDK metadata.
+
+For Host implementations, preserve the received sender version before constructing a local SDK
+`DeviceInfo`. A local model reports the Host dependency's build version, which can differ from
+the initiating SDK. The agreed backend field is `reqHead.semiIntegratedAppInfo.sdkVersion`.
+See [release notes](RELEASE-NOTES.md#v111) for migration details.
+
 
 ## Features
 
@@ -19,12 +36,18 @@ Taplink SDK is a payment integration SDK provided by SUNBAY for Android POS appl
   - Support for various transaction types (Sale, Refund, Void, Auth, etc.)
   - Card network routing: specify CREDIT or DEBIT for card payment routing (auto-detection when not specified)
   - Receipt print control: specify NONE, MERCHANT, CUSTOMER, BOTH, or AUTO (determined by Tapro app when not specified)
-  - Signature routing control (Sale/Auth): ON_SCREEN or ON_RECEIPT
+  - Signature routing and Skip control for Sale, Auth, and non-referenced Refund
   - Synchronous and asynchronous calling methods
   - Comprehensive transaction query functionality
 
+- **Store-and-Forward (SAF)**
+  - Per-Sale routing with `ONLINE_ONLY` or `OFFLINE_ONLY`. Tapro v1.0.6 keeps an omitted `safMode` online.
+  - Terminal offline-mode, risk-limit, connectivity, and upload-mode controls
+  - Masked Pending/transaction queries, single upload, upload-all task recovery, and result callbacks
+  - Local acceptance returns `safStatus = APPROVED` with `transactionStatus = null`. Wait for the final upload outcome before recording issuer approval.
+
 - **Sub_Screen (USB Customer-Facing Screen)** *(since v1.0.9)*
-  - `ConnectionConfig.createSubScreenMode()` — dedicated mode that connects over USB VSP to a **remote** Tapro terminal and automatically launches ("拉起") Tapro's screen player as part of `connect()` (failure = connection error, code `351`)
+  - `ConnectionConfig.createSubScreenMode()` — dedicated mode that connects over USB VSP to a **remote** Tapro terminal and automatically launches Tapro's screen player as part of `connect()` (failure = connection error, code `351`)
   - For an optional screen outside Sub-Screen mode, call `TaplinkSDK.openUsbScreenPlayer()` explicitly after connecting
   - Drive ad carousel, order list, and tip selection on external display
   - See [SUB_SCREEN_INTEGRATION.md](./SUB_SCREEN_INTEGRATION.md) — connecting from a primary-screen terminal to Tapro on a secondary-screen terminal with `createSubScreenMode()`
@@ -48,7 +71,7 @@ Add the following dependency to your app module's `build.gradle.kts`:
 
 ```kotlin
 dependencies {
-    implementation("com.sunmi:sunbay-taplink-sdk-android:1.0.10")
+    implementation("com.sunmi:sunbay-taplink-sdk-android:1.1.1")
 }
 ```
 
@@ -56,9 +79,11 @@ dependencies {
 
 ### Basic Integration (3 Steps)
 
+The snippets use application-defined UI and reconciliation helpers. Reconciliation calls `client.query()` with the original request ID and keeps an unknown outcome pending until confirmed.
+
 #### Step 1: Initialize SDK
 
-Initialize the SDK in your Application class:
+Initialize the SDK in your Application class. Supply the two app-side `BuildConfig` fields from your local secrets configuration.
 
 ```kotlin
 class MyApplication : Application() {
@@ -66,14 +91,29 @@ class MyApplication : Application() {
         super.onCreate()
 
         val config = TaplinkConfig.create(
-            appId = "your_app_id",
-            secretKey = "your_secret_key"
+            appId = BuildConfig.TAPLINK_APP_ID,
+            secretKey = BuildConfig.TAPLINK_SECRET_KEY
         )
 
         TaplinkSDK.init(this, config)
     }
 }
 ```
+
+Field setters update their receiver and return it, so both separate calls and chains work:
+
+```kotlin
+config.setTimeout(30)
+// Optional on Tapro v1.0.6+. Omit this line to show the terminal result page.
+config.setResultDisplay(ResultDisplay.SKIP)
+config.setLogEnabled(false).setLogLevel(LogLevel.INFO)
+TaplinkSDK.init(context, config)
+```
+
+`ResultDisplay.AUTO` shows the Tapro result page by default. With `SKIP`, Tapro hides the result content, completes printing and any reprint prompt, and waits for card removal before returning the result. Older terminals ignore this option. It applies to the entire SDK instance.
+
+Finish configuration before initialization. Later setters do not update an initialized SDK.
+Use `copy()` for independent top-level values; see [field setter ownership](API-REFERENCE.md#field-setter-ownership).
 
 #### Step 2: Connect to Payment Terminal
 
@@ -145,13 +185,14 @@ private fun processPayment() {
     val client = TaplinkSDK.getClient()
     
     // Create sale request
+    val requestId = java.util.UUID.randomUUID().toString().replace("-", "")
     val amount = AmountInfo()
         .setOrderAmount(BigDecimal("1000"))  // $10.00 in smallest currency unit
         .setPricingCurrency("USD")
     
     val request = SaleRequest.builder()
         .setReferenceOrderId("ORDER_${System.currentTimeMillis()}")
-        .setTransactionRequestId("TXN_${System.currentTimeMillis()}")
+        .setTransactionRequestId(requestId)
         .setAmount(amount)
         .setPaymentMethod(PaymentMethodInfo(PaymentCategory.CARD))
         .setSignatureConfig(SignatureConfig.onScreen())
@@ -161,48 +202,38 @@ private fun processPayment() {
     // Execute sale transaction
     client.sale(request, object : PaymentCallback {
         override fun onSuccess(result: PaymentResult) {
-            // onSuccess = terminal returned a final response. Inspect the result to
-            // determine the actual outcome — approved, declined, or processing.
             when {
-                result.isSuccess()    -> {
-                    // Transaction approved by issuer
-                    Toast.makeText(this@MainActivity,
-                        "Payment approved: ${result.transactionId}",
-                        Toast.LENGTH_SHORT).show()
-                }
-                result.isFailed()     -> {
-                    // Transaction declined, cancelled, or failed by issuer/terminal
-                    // Use result.code and result.message for detailed error analysis
-                    Toast.makeText(this@MainActivity,
-                        "Payment failed: ${result.message}",
-                        Toast.LENGTH_SHORT).show()
-                }
-                result.isProcessing() -> {
-                    // Gateway still deciding — poll with client.query() until terminal
-                    pollForFinalStatus(result.transactionRequestId!!)
-                }
+                result.isSuccess() -> runOnUiThread { showApproved(result) }
+                result.isFailed() -> runOnUiThread { showDeclinedOrCancelled(result) }
+                result.isProcessing() -> pollForFinalStatus(requestId)
+                else -> reconcileOriginalTransaction(requestId)
             }
         }
-        
+
         override fun onFailure(error: PaymentError) {
-            // Technical/communication error — no response received from terminal.
-            // This is NOT a card decline. Check error.canRetryWithSameId for retry guidance.
-            Toast.makeText(this@MainActivity,
-                "Error: ${error.message}",
-                Toast.LENGTH_SHORT).show()
+            if (error.code == "306") {
+                pollForFinalStatus(requestId)
+            } else {
+                runOnUiThread { showTechnicalError(error) }
+            }
         }
-        
+
         override fun onProgress(event: PaymentEvent) {
-            // Update progress UI (waiting for card, PIN entry, authorizing, etc.)
-            updateProgressUI(event.message)
+            runOnUiThread { updateProgressUI(event.eventMsg) }
         }
     })
 }
 ```
 
-That's it! You've completed the basic integration in just 3 steps.
+Callbacks can run on background threads. Dispatch UI work to the main thread. When the connection owner is destroyed, call `TaplinkSDK.disconnect()` and `TaplinkSDK.removeConnectionListener()`.
 
 **Session `INIT`:** After a physical connection is established, the SDK runs **INIT** with Tapro on the **first payment operation** (not necessarily inside `onConnected`). If the transport drops, INIT state is cleared and the next transaction performs INIT again—avoid assuming INIT remains valid across disconnect/reconnect.
+
+**Pre-payment readiness (v1.1.1 with Tapro v1.0.6).** For On-Device, LAN, Cable, and Sub-Screen connections, a ready terminal takes the direct payment path. If a connected terminal reports `NOT_READY`, the SDK sends one internal `INIT`. It sends the original payment once, only after initialization succeeds and a fresh status check confirms readiness.
+
+- Preparation has a separate 60-second budget, including up to 10 seconds for the status check. Timeout returns `212`, confirmed unavailability returns `307`, and a concurrent request for the same terminal returns `305`.
+- Initialization errors reach the original callback. Disconnect, SDK reinitialization, or session replacement fails the unsent payment with `213`. A late response cannot submit it.
+- The SDK does not replay initialization or payment requests. The submitted payment keeps its own timeout.
 
 **`deviceId` and `taproVersion` in `onConnected`:** These parameters are placeholders at the time `onConnected` fires. The actual device ID and Tapro version are exchanged during INIT, which happens on the first transaction. To read the real values, call `TaplinkSDK.getConnectedDeviceId()` and `TaplinkSDK.getTaproVersion()` after the first transaction completes.
 
@@ -258,12 +289,12 @@ alwaysApply: false
 
 ## Critical Rules (Never Break)
 - All amounts in SMALLEST CURRENCY UNIT (cents): $10.00 → `BigDecimal("1000")`
-- `transactionRequestId` MUST be globally unique per request — use `"TXN_${System.currentTimeMillis()}"`
+- `transactionRequestId` MUST be globally unique per new transaction (1–32 characters) — use `java.util.UUID.randomUUID().toString().replace("-", "")`
 - Never reuse `transactionRequestId` after errors 307, 308, 309, 310, 311
 - Error 306 (timeout): MUST call `client.query()` BEFORE creating any new transaction
 - Only import from `lib_taplink_sdk` — never import `lib_taplink_communication`
 - Always call `TaplinkSDK.disconnect()` + `TaplinkSDK.removeConnectionListener()` in `onDestroy()`
-- top-level `tipConfig` and `AmountInfo.tipAmount` are mutually exclusive — set one or neither
+- tip collection settings and `AmountInfo.tipAmount` are mutually exclusive. Sale may include an adjustment-only switch (v1.1.1).
 
 ## SDK Entry Points
 ```kotlin
@@ -280,7 +311,7 @@ TaplinkSDK.getConnectionStatus(): String?
 ```kotlin
 val request = SaleRequest.builder()
     .setReferenceOrderId("ORDER_${System.currentTimeMillis()}")
-    .setTransactionRequestId("TXN_${System.currentTimeMillis()}")
+    .setTransactionRequestId(java.util.UUID.randomUUID().toString().replace("-", ""))
     .setAmount(AmountInfo(BigDecimal("1000"), "USD"))   // 1000 cents = $10.00
     .setPaymentMethod(PaymentMethodInfo(PaymentCategory.CARD))
     .build()
@@ -290,14 +321,14 @@ TaplinkSDK.getClient().sale(request, object : PaymentCallback {
     override fun onSuccess(result: PaymentResult) {
         when {
             result.isSuccess()    -> confirmPayment(result)
-            result.isProcessing() -> pollStatus(result.transactionRequestId!!)
-            result.isFailed()     -> showDeclined(result.message)
+            result.isProcessing() -> pollStatus(request.transactionRequestId)
+            result.isFailed()     -> runOnUiThread { showDeclined(result.message) }
         }
     }
     override fun onFailure(error: PaymentError) {
-        if (error.code == "306") pollStatus(error.transactionRequestId!!)
+        if (error.code == "306") pollStatus(request.transactionRequestId)
         else if (error.canRetryWithSameId) retry()
-        else showError(error.message)
+        else runOnUiThread { showError(error.message) }
     }
 })
 ```
@@ -338,7 +369,7 @@ TipConfig(
         names = null                          // Optional labels
     )
 )
-// Do NOT set AmountInfo.tipAmount when using top-level tipConfig
+// Do NOT set AmountInfo.tipAmount when supplying tip collection options
 ```
 
 ## PaymentCallback — UI thread
@@ -366,7 +397,7 @@ This project uses the Taplink SDK (lib_taplink_sdk) from SUNBAY for Android paym
 
 Critical rules — always follow these when generating Taplink code:
 - All amounts are in the SMALLEST CURRENCY UNIT: $10.00 USD = BigDecimal("1000") (1000 cents)
-- transactionRequestId must be globally unique per request: always use "TXN_${System.currentTimeMillis()}"
+- transactionRequestId must be globally unique per new transaction (1–32 characters): always use java.util.UUID.randomUUID().toString().replace("-", "")
 - onSuccess = terminal processed the request. Always check result.isSuccess() / isFailed() / isProcessing()
 - onFailure = communication error ONLY. Never contains transaction results — card declines arrive via onSuccess
 - Error 306 = timeout: MUST call client.query() to check status BEFORE creating any new transaction
@@ -375,14 +406,14 @@ Critical rules — always follow these when generating Taplink code:
 - Only import from lib_taplink_sdk — never from lib_taplink_communication
 - PaymentCallback methods run on a background thread — always use runOnUiThread {} for UI updates
 - Always call TaplinkSDK.disconnect() AND TaplinkSDK.removeConnectionListener() in onDestroy()
-- top-level `tipConfig` and `AmountInfo.tipAmount` are mutually exclusive — set one or neither, never both
+- tip collection settings and `AmountInfo.tipAmount` are mutually exclusive. Sale may include an adjustment-only switch (v1.1.1).
 
 Integration flow: TaplinkSDK.init() → TaplinkSDK.connect() → TaplinkSDK.getClient() → .sale()/.refund()/etc.
 ```
 
 #### Other AI Tools (Claude, ChatGPT, Windsurf, etc.)
 
-Paste the contents of [`llms.txt`](./llms.txt) at the beginning of your chat or add it as a project context file. This file contains the complete SDK reference in a compact, AI-readable format.
+Add this README and the [API reference](./API-REFERENCE.md) to your project context. Include the [v1.1.1 release notes](./RELEASE-NOTES.md#v111) when upgrading an existing integration.
 
 ---
 
@@ -465,13 +496,13 @@ Before committing AI-generated code, verify these items:
 | Check | What to look for |
 |-------|-----------------|
 | ✅ Amount unit | `BigDecimal("1000")` for $10.00 — **not** `BigDecimal("10.00")` |
-| ✅ Transaction ID | `"TXN_${System.currentTimeMillis()}"` — not sequential integers |
+| ✅ Transaction ID | `java.util.UUID.randomUUID().toString().replace("-", "")` — not sequential integers |
 | ✅ Error 306 | `client.query()` called before any new transaction attempt |
 | ✅ Error 307/308 | New ID generated, not the original ID reused |
 | ✅ UI thread | `runOnUiThread {}` inside every callback that touches UI |
 | ✅ Lifecycle | `disconnect()` + `removeConnectionListener()` in `onDestroy()` |
 | ✅ Import path | `com.sunmi.tapro.taplink.sdk.*` — no `lib_taplink_communication` imports |
-| ✅ tipConfig | `amount.tipAmount` is `null` when top-level `tipConfig` is set |
+| ✅ tipConfig | `amount.tipAmount` is `null` when tip collection options are set |
 
 ---
 
@@ -534,6 +565,8 @@ TaplinkSDK.connect(connectionConfig, connectionListener)
 - While connected, periodic REQ and a **peer silence** watchdog (default **5 seconds** without handshake or payload after peer activity; adjust `RS232_HSK_PEER_SILENCE_MS` in `SerialServiceKernel` if you maintain a fork) help detect a dead or unplugged far end. USB attach checks and I/O errors complement this.
 - Ensure the host app has **USB host** support and grants **USB permission** when the system prompts; RS232 uses standard Android USB serial probing (e.g. FTDI, CH340, PL2303).
 
+**USB recovery (v1.1.1).** A read, write, or probe failure on an established USB VSP, RS232 USB serial, AOA, or Sub-Screen link allows one silent recovery attempt within 10 seconds. Confirmed physical detachment ends recovery immediately, regardless of `autoReconnect`. The listener receives one `onDisconnected` notification (code `213`). Plug the cable back in and call `connect()` explicitly. Submitted payments retain their callbacks, request IDs, and deadlines. On `306`, query the original ID before deciding how to proceed.
+
 ### Cross-Device over LAN
 
 For POS devices connected to payment terminals via local network (wired/wireless).
@@ -578,6 +611,8 @@ connectLan()
 - Manual host/port is applied first when provided by the user.
 - During runtime, when mDNS reports that the same terminal moved to a new host/port (for example 8443 -> 8444), the SDK can reconnect automatically.
 - For address-change auto reconnect, you must both call `TaplinkSDK.setConnectionListener(listener)` and pass a listener in `TaplinkSDK.connect(config, listener)`.
+
+**LAN takeover (v1.1.1).** When another client takes ownership, the displaced session stops silent recovery, background discovery, and automatic reconnection. Unsent transactions fail with `213`. The listener receives one `onDisconnected` notification with reason `TAKEN_OVER` (code `213`). Submitted payments keep their original callbacks, IDs, and deadlines.
 
 ### Sub-Screen Mode
 
@@ -673,7 +708,7 @@ The QR scanner is built on **CameraX** and **ZXing**. These are `implementation`
 ```kotlin
 dependencies {
     // Taplink SDK
-    implementation("com.sunmi:sunbay-taplink-sdk-android:1.0.10")
+    implementation("com.sunmi:sunbay-taplink-sdk-android:1.1.1")
 
     // Required only if you use the QR scan APIs
     val cameraxVersion = "1.3.4"
@@ -703,7 +738,7 @@ dependencies {
 
 ## Determining Transaction Result
 
-The SDK uses a clear callback separation:
+For SAF, check `safStatus` when `transactionStatus` is null. See [local acceptance and final results](#store-and-forward-saf). For online payments, use the following callbacks.
 
 - **`onSuccess(result)`** — Tapro received and processed the request. Inspect `result` to determine the outcome.
 - **`onFailure(error)`** — Communication or technical error. No response was received from the terminal.
@@ -711,7 +746,7 @@ The SDK uses a clear callback separation:
 
 | Callback | Meaning | Action |
 |----------|---------|--------|
-| `onSuccess` | Terminal returned a final result | Inspect `result.isSuccess()` / `isFailed()` / `isProcessing()` |
+| `onSuccess` | Terminal returned a transaction result | Inspect `result.isSuccess()` / `isFailed()` / `isProcessing()` |
 | `onFailure` | Communication error — no result received | Check `error.code` for retry guidance |
 | `onProgress` | Transaction stage update | Update UI with progress |
 
@@ -732,15 +767,15 @@ client.sale(request, object : PaymentCallback {
         when {
             error.code == "306" -> {
                 // Timeout — query transaction status before retrying
-                pollTransactionStatus(error.transactionRequestId!!)
+                pollTransactionStatus(request.transactionRequestId)
             }
             error.canRetryWithSameId -> retryWithSameRequest()
-            else -> createNewTransaction() // New transactionRequestId required
+            else -> handleError(error) // Check the outcome before starting a new transaction.
         }
     }
 
     override fun onProgress(event: PaymentEvent) {
-        updateProgressUI(event.eventMsg)
+        runOnUiThread { updateProgressUI(event.eventMsg) }
     }
 })
 ```
@@ -764,7 +799,7 @@ val amount = AmountInfo()
 
 val request = SaleRequest.builder()
     .setReferenceOrderId("ORDER_${System.currentTimeMillis()}")
-    .setTransactionRequestId("TXN_${System.currentTimeMillis()}")
+    .setTransactionRequestId(java.util.UUID.randomUUID().toString().replace("-", ""))
     .setAmount(amount)
     .setPaymentMethod(PaymentMethodInfo(PaymentCategory.CARD))
     .setDescription("Product Purchase")
@@ -799,6 +834,12 @@ val config = SignatureConfig.none()
 val config = SignatureConfig.useHostConfig()
 ```
 
+#### Signature Skip control (v1.1.1)
+
+On Tapro v1.0.6+, `SignatureConfig.onScreen().setAllowSkip(false)` hides **Skip** and blocks the back key. The default (`null`) and `true` show **Skip**. The option applies even with `useHostConfig = true` whenever an on-screen signature is requested. It does not change when or where a signature is required.
+
+> If the cardholder cannot sign with Skip disabled, Tapro rejects `ABORT` at this stage. Restarting the terminal exits the screen and leaves the transaction outcome uncertain. An unsigned offline Sale is discarded on restart. On `306`, query first. For a retry after `307` or `308`, use a new request ID and set `allowSkip` again.
+
 #### SignatureConfig behavior:
 
 - **`SignatureEntryLocation.ON_SCREEN`** — force the on-screen e-signature flow.
@@ -822,14 +863,14 @@ val config = SignatureConfig.useHostConfig()
 ```kotlin
 val sale = SaleRequest.builder()
     .setReferenceOrderId("ORDER_1001")
-    .setTransactionRequestId("TXN_1001")
+    .setTransactionRequestId(java.util.UUID.randomUUID().toString().replace("-", ""))
     .setAmount(AmountInfo.of(1000L, "USD"))
     .setSignatureConfig(SignatureConfig.onReceipt())
     .build()
 
 val auth = AuthRequest.builder()
     .setReferenceOrderId("AUTH_1001")
-    .setTransactionRequestId("TXN_AUTH_1001")
+    .setTransactionRequestId(java.util.UUID.randomUUID().toString().replace("-", ""))
     .setAmount(
         AuthAmountInfo()
             .setAuthAmount(BigDecimal("5000"))
@@ -841,7 +882,7 @@ val auth = AuthRequest.builder()
 // Require signature only for transactions > $100
 val premiumSale = SaleRequest.builder()
     .setReferenceOrderId("ORDER_2001")
-    .setTransactionRequestId("TXN_2001")
+    .setTransactionRequestId(java.util.UUID.randomUUID().toString().replace("-", ""))
     .setAmount(AmountInfo.of(15000L, "USD"))
     .setSignatureConfig(SignatureConfig.onScreenAbove(BigDecimal("10000")))
     .build()
@@ -849,14 +890,14 @@ val premiumSale = SaleRequest.builder()
 
 ### Tip Configuration
 
-When you want the terminal to collect tip interactively, set top-level `tipConfig` on `SaleRequest` or `PostAuthRequest`. `tipConfig` and `amount.tipAmount` are mutually exclusive, so `tipAmount` must be `null`.
+When you want the terminal to collect tip interactively, set top-level `tipConfig` on `SaleRequest` or `PostAuthRequest`. Collection options require `amount.tipAmount` to be absent.
 
 When the tip amount is already known, keep `orderAmount` as the pre-tip order subtotal and set `amount.tipAmount` separately. Tapro receives the amount breakdown, calculates the final transaction total, and returns that total in the transaction result. If tip is folded into `orderAmount`, tax may also be calculated on the tip portion.
 
 ```kotlin
 val request = SaleRequest(
     referenceOrderId = "ORDER001",
-    transactionRequestId = "TXN001",
+    transactionRequestId = java.util.UUID.randomUUID().toString().replace("-", ""),
     amount = AmountInfo(
         orderAmount = BigDecimal("1000"),
         pricingCurrency = "USD",
@@ -878,11 +919,12 @@ val request = SaleRequest(
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `useHostConfig` | `Boolean` | ❌ | `false` | Whether to use the terminal's tip configuration (true) or the request configuration (false). When `true`, all other TipConfig fields are ignored and the terminal settings are used as-is. |
+| `useHostConfig` | `Boolean` | ❌ | `false` | Selects terminal or per-request tip collection settings. On terminals that support sign-in policy, this also selects the source of the online card Sale adjustment switch. |
 | `onScreenTip` | `Boolean` | ❌ | `false` | Whether to enable on-screen tip prompt. `true` → show terminal tip screen; `false` → customer writes tip on receipt. |
 | `tipMode` | `TipMode` | ❌ | `ON_SALE` | When the tip is collected. `ON_SALE` — collected during the sale; `AFTER_SALE` — collected after the sale completes via `TipAdjust` transaction. |
 | `tipWithTax` | `Boolean` | ❌ | `false` | Whether tip percentage is calculated on amount including tax. Only applies when `feeMode=RATE`. |
 | `suggestions` | `TipSuggestions?` | ❌ | `null` | Predefined tip options displayed to the customer. When provided and `onScreenTip=true`, shown as selectable buttons on screen; when `onScreenTip=false`, printed on receipt. |
+| `allowTipAdjustment` | `Boolean?` | ❌ | `null` | Per-Sale adjustment switch. See [Sale adjustment policy](#sale-adjustment-policy-v111). |
 
 **`TipSuggestions`**
 
@@ -906,9 +948,28 @@ val request = SaleRequest(
 | `RATE` | Suggestion values are tip percentages. `15` means 15% of the order amount. |
 | `AMOUNT` | Suggestion values are fixed tip amounts in the smallest currency unit (cents). `100` means $1.00 USD. |
 
-> **Mutual exclusivity:** top-level `tipConfig` and `amount.tipAmount` cannot be set at the same time. Use `tipConfig` for interactive terminal tip collection; use `tipAmount` when the tip amount is known upfront and keep it separate from `orderAmount` so Tapro can calculate and return the final transaction total correctly.
+Keep a known tip in `amount.tipAmount`, separate from `orderAmount`. Omit all tip collection options when sending a known amount.
+
+#### Sale adjustment policy (v1.1.1)
+
+```kotlin
+val tips = TipConfig(allowTipAdjustment = true) // also valid with an existing amount.tipAmount
+val hostTips = TipConfig(useHostConfig = true) // use terminal policy, omit amount.tipAmount
+```
+
+Pass the configuration to `SaleRequest.Builder.setTipConfig`. Java callers can use `new TipConfig().setAllowTipAdjustment(true)`. The SDK sends an explicit `true` or `false` and omits an unspecified switch. Passing the switch alone preserves the terminal’s existing tip collection and receipt settings.
+
+For an online semi-integrated card Sale on Tapro terminals that support sign-in policy, `useHostConfig = true` selects the adjustment setting received at sign-in, even when the request specifies the opposite value. With `useHostConfig = false` or omitted, the terminal uses the per-Sale switch. It sends the selected `true` or `false` to the processor and omits the field if the selected source has no value. Older terminals that support only the per-Sale switch use the request value in both modes.
 
 ---
+
+### Sale surcharge rate (v1.1.1)
+
+On Tapro v1.0.6+, call `SaleRequest.Builder.setSurchargeConfig(SurchargeConfig(useHostConfig = false, surchargeRate = BigDecimal("3.5")))` for a 3.5% rate. With `useHostConfig = true`, Tapro uses its configured rate and ignores the request rate.
+
+- Tapro multiplies `orderAmount + taxAmount + customFee` by the percentage and rounds down to a whole minor unit. The total includes the returned `amount.surchargeAmount`. An unconfigured terminal rate or a calculated amount of zero lets the Sale proceed without a surcharge. The SDK and Tapro impose no rate cap. Integrators must enforce applicable limits.
+- Use `surchargeConfig` only for Sale. Omit `amount.surchargeAmount` entirely, including zero. An explicit rate must be positive when `useHostConfig = false`. Invalid combinations throw `TransactionRequestValidationException` from `SaleRequest.Builder.build()` or return `302` through `execute()`.
+- For a debit card, the default `onSurchargeRemovalRequired` implementation leaves confirmation to Tapro. Return `true` to show a POS prompt as well. Call `decision.accept()` to remove the fee and continue or `decision.reject()` to cancel. The first answer wins. No answer within `info.timeoutSeconds` (60 seconds) cancels the Sale. Dismiss the prompt on `PaymentEvent.SurchargeRemovalResolved` through `onProgress`.
 
 ### Refund Transaction
 
@@ -922,7 +983,7 @@ val amount = AmountInfo()
     .setPricingCurrency("USD")
 
 val request = RefundRequest.referencedBuilder()
-    .setTransactionRequestId("TXN_${System.currentTimeMillis()}")
+    .setTransactionRequestId(java.util.UUID.randomUUID().toString().replace("-", ""))
     .setOriginalTransactionId("TXN20231119001")
     .setAmount(amount)
     .setPaymentMethod(PaymentMethodInfo(PaymentCategory.CARD))
@@ -940,7 +1001,7 @@ val amount = AmountInfo()
     .setPricingCurrency("USD")
 
 val request = RefundRequest.nonReferencedBuilder()
-    .setTransactionRequestId("TXN_${System.currentTimeMillis()}")
+    .setTransactionRequestId(java.util.UUID.randomUUID().toString().replace("-", ""))
     .setReferenceOrderId("REFUND_${System.currentTimeMillis()}")
     .setAmount(amount)
     .setPaymentMethod(PaymentMethodInfo(PaymentCategory.CARD))
@@ -956,7 +1017,7 @@ Cancel a same-day transaction (faster than refund, no online authorization requi
 
 ```kotlin
 val request = VoidRequest.builder()
-    .setTransactionRequestId("TXN_${System.currentTimeMillis()}")
+    .setTransactionRequestId(java.util.UUID.randomUUID().toString().replace("-", ""))
     .setOriginalTransactionId("TXN20231119001")
     .setDescription("Cancel Transaction")
     .build()
@@ -977,7 +1038,7 @@ val amount = AuthAmountInfo()
 
 val request = AuthRequest.builder()
     .setReferenceOrderId("AUTH_${System.currentTimeMillis()}")
-    .setTransactionRequestId("TXN_${System.currentTimeMillis()}")
+    .setTransactionRequestId(java.util.UUID.randomUUID().toString().replace("-", ""))
     .setAmount(amount)
     .setDescription("Hotel Reservation")
     .build()
@@ -995,7 +1056,7 @@ val amount = AmountInfo()
     .setPricingCurrency("USD")
 
 val request = PostAuthRequest.builder()
-    .setTransactionRequestId("TXN_${System.currentTimeMillis()}")
+    .setTransactionRequestId(java.util.UUID.randomUUID().toString().replace("-", ""))
     .setOriginalTransactionId("TXN20231119002")
     .setAmount(amount)
     .setDescription("Complete Hotel Payment")
@@ -1014,15 +1075,15 @@ Query transaction status, especially useful for timeout scenarios.
 
 ```kotlin
 val query = QueryRequest()
-    .setTransactionRequestId("TXN20231119001")
+    .setTransactionRequestId(originalRequestId)
 
-client.query(query, object : PaymentCallback {
-    override fun onSuccess(result: PaymentResponse) {
-        // Handle query result
-        when (result.transactionStatus) {
-            "SUCCESS" -> handleSuccess(result)
-            "PROCESSING" -> continuePolling()
-            "FAILED" -> handleFailure(result)
+client.query(query, object : PaymentCallbackAdapter() {
+    override fun onSuccess(result: PaymentResult) {
+        when {
+            result.isSuccess() -> handleSuccess(result)
+            result.isProcessing() -> continuePolling()
+            result.isFailed() -> handleFailure(result)
+            else -> reconcileSafStatus(result.safStatus)
         }
     }
     
@@ -1038,24 +1099,34 @@ End-of-day settlement to close the current batch.
 
 ```kotlin
 val request = BatchCloseRequest.builder()
-    .setTransactionRequestId("TXN_${System.currentTimeMillis()}")
+    .setTransactionRequestId(java.util.UUID.randomUUID().toString().replace("-", ""))
     .setDescription("Batch Close")
     .setPrintReceipt(PrintReceipt.BOTH)
     .build()
 
-client.batchClose(request, object : PaymentCallback {
-    override fun onSuccess(result: PaymentResponse) {
+client.batchClose(request, object : PaymentCallbackAdapter() {
+    override fun onSuccess(result: PaymentResult) {
+        when {
+            result.isProcessing() -> return pollForFinalStatus(result)
+            result.isFailed() -> return handleFailure(result)
+            !result.isSuccess() -> return handleUnknownStatus(result)
+        }
         val batchInfo = result.batchCloseInfo
-        // Display batch summary
-        showBatchSummary(
-            batchNo = result.batchNo,
-            totalCount = batchInfo?.totalCount ?: 0,
-            totalAmount = batchInfo?.totalAmount ?: BigDecimal.ZERO
-        )
+        runOnUiThread {
+            showBatchSummary(
+                batchNo = result.batchNo,
+                totalCount = batchInfo?.totalCount,
+                totalAmount = batchInfo?.totalAmount
+            )
+        }
     }
     
     override fun onFailure(error: PaymentError) {
-        // Handle error
+        when (error.code) {
+            "317" -> reviewPendingItems(error.safPendingSummary)
+            "306" -> reconcileOriginalTransaction(request.transactionRequestId)
+            else -> handleError(error)
+        }
     }
 })
 ```
@@ -1074,6 +1145,8 @@ client.batchClose(request, object : PaymentCallback {
 
 ### Abort Transaction
 
+In v1.1.1, supply only the in-progress payment ID as `originalTransactionRequestId`. Abort needs no new `transactionRequestId`.
+
 Cancel an in-progress transaction **before** it reaches the payment gateway (e.g., while waiting for card tap). Once the gateway request is sent, use Void (same-day) or Refund (cross-day) to reverse instead.
 
 ```kotlin
@@ -1082,15 +1155,19 @@ val request = AbortRequest.builder()
     .setDescription("User cancelled")
     .build()
 
-client.abort(request, object : PaymentCallback {
-    override fun onSuccess(result: PaymentResponse) {
-        // Abort successful — clear pending transaction state
-        clearPendingTransaction()
+client.abort(request, object : PaymentCallbackAdapter() {
+    override fun onSuccess(result: PaymentResult) {
+        when {
+            result.isSuccess() -> clearPendingTransaction()
+            result.isProcessing() -> queryOriginalPayment()
+            result.isFailed() -> handleFailure(result)
+            else -> queryOriginalPayment()
+        }
     }
 
     override fun onFailure(error: PaymentError) {
-        // Abort failed — transaction may have already reached the gateway
-        // Use Void or Refund to reverse if needed
+        // Verify the original payment before deciding on any reversal.
+        queryOriginalPayment()
     }
 })
 ```
@@ -1103,16 +1180,19 @@ Adjust the tip amount after a sale is authorized. Typically used when a customer
 
 ```kotlin
 val request = TipAdjustRequest.builder()
-    .setTransactionRequestId("TXN_${System.currentTimeMillis()}")
+    .setTransactionRequestId(java.util.UUID.randomUUID().toString().replace("-", ""))
     .setOriginalTransactionId("TXN20231119001")  // original sale transaction ID
     .setTipAmount(BigDecimal("200"))              // $2.00 (smallest currency unit)
     .setDescription("Tip adjustment")
     .build()
 
-client.tipAdjust(request, object : PaymentCallback {
-    override fun onSuccess(result: PaymentResponse) {
-        if (result.isSuccess()) {
-            showTipConfirmation(result.amount.tipAmount)
+client.tipAdjust(request, object : PaymentCallbackAdapter() {
+    override fun onSuccess(result: PaymentResult) {
+        when {
+            result.isSuccess() -> runOnUiThread { showTipConfirmation(result.amount?.tipAmount) }
+            result.isProcessing() -> pollForFinalStatus(result)
+            result.isFailed() -> handleFailure(result)
+            else -> handleUnknownStatus(result)
         }
     }
 
@@ -1122,7 +1202,7 @@ client.tipAdjust(request, object : PaymentCallback {
 })
 ```
 
-**Note:** The original sale must be in the current open batch. Use with `TipMode.AFTER_SALE` in `TipConfig`.
+**Note:** The original Sale must be in the current open batch and its [adjustment policy](#sale-adjustment-policy-v111) must allow the change. Pass the original Sale’s `transactionId` as `originalTransactionId`.
 
 ### Incremental Authorization
 
@@ -1134,16 +1214,19 @@ val amount = AmountInfo()
     .setPricingCurrency("USD")
 
 val request = IncrementalAuthRequest.builder()
-    .setTransactionRequestId("TXN_${System.currentTimeMillis()}")
+    .setTransactionRequestId(java.util.UUID.randomUUID().toString().replace("-", ""))
     .setOriginalTransactionId("TXN20231119002")  // original Auth transaction ID
     .setAmount(amount)
     .setDescription("Incremental auth — room service")
     .build()
 
-client.incrementalAuth(request, object : PaymentCallback {
-    override fun onSuccess(result: PaymentResponse) {
-        if (result.isSuccess()) {
-            updateAuthorizedAmount(result.amount.transAmount)
+client.incrementalAuth(request, object : PaymentCallbackAdapter() {
+    override fun onSuccess(result: PaymentResult) {
+        when {
+            result.isSuccess() -> runOnUiThread { updateAuthorizedAmount(result.amount?.transAmount) }
+            result.isProcessing() -> pollForFinalStatus(result)
+            result.isFailed() -> handleFailure(result)
+            else -> handleUnknownStatus(result)
         }
     }
 
@@ -1177,41 +1260,13 @@ override fun onSuccess(result: PaymentResult) {
 
 ```kotlin
 override fun onFailure(error: PaymentError) {
-    // Communication/technical error — no transaction result was received.
-    val code = error.code
-    val message = error.message
-    val suggestion = error.suggestion
-    val canRetry = error.canRetryWithSameId
-    
-    when (error.detail.category) {
-        ErrorCategory.INITIALIZATION -> {
-            // SDK not ready: reinitialize
-            showDialog("Initialization Error", message, suggestion)
-        }
-        
-        ErrorCategory.CONNECTION -> {
-            // Connection lost: reconnect
-            showDialog("Connection Error", message, suggestion)
-        }
-        
-        ErrorCategory.AUTHENTICATION -> {
-            // Invalid credentials: check config
-            showDialog("Authentication Failed", message, suggestion)
-        }
-        
-        ErrorCategory.TRANSACTION -> {
-            // Error 306 is ambiguous: query before any retry or new request.
-            if (code == "306") {
-                client.query(
-                    QueryRequest().setTransactionRequestId(/* original request ID */),
-                    queryCallback
-                )
-            } else if (canRetry) {
-                retryWithSameRequest()
-            } else {
-                createNewTransaction()
-            }
-        }
+    when (error.code) {
+        "306" -> client.query(
+            QueryRequest().setTransactionRequestId(originalRequestId),
+            queryCallback
+        )
+        "317" -> runOnUiThread { reviewPendingItems(error.safPendingSummary) }
+        else -> runOnUiThread { reviewFailureBeforeRetry(error) }
     }
 }
 ```
@@ -1263,6 +1318,7 @@ The SDK uses a segmented error code design for quick problem identification.
 | 301-305 | Parameter/Send error | Check parameters and network | ✅ Same ID OK |
 | 306 | Response timeout | **Query status first** | ⚠️ Query then decide |
 | 307-311 | Transaction failed | Review details, retry with new ID | ❌ Must use new ID |
+| 317 | Pending SAF items block batch close | Inspect `error.safPendingSummary` and clear pending items by upload or eligible local void | Retry batch close with the original batch request ID after the queue clears |
 
 **Retry Rules:**
 - ✅ **Same ID OK**: Safe to retry with the same `transactionRequestId`
@@ -1303,7 +1359,7 @@ val wrongAmount = AmountInfo()
 ### Order ID vs Transaction Request ID
 
 - **referenceOrderId**: Merchant order number (one order can contain multiple transactions)
-- **transactionRequestId**: Transaction request ID (unique for each transaction)
+- **transactionRequestId**: Globally unique ID for each new transaction (1–32 characters). Longer IDs fail locally with `302`. A UUID without hyphens fits in 32 characters.
 
 **Example:**
 
@@ -1313,14 +1369,14 @@ val orderId = "ORDER001"
 // Sale transaction
 val saleRequest = SaleRequest.builder()
     .setReferenceOrderId(orderId)           // Same
-    .setTransactionRequestId("TXN001_SALE") // Different
+    .setTransactionRequestId(java.util.UUID.randomUUID().toString().replace("-", "")) // Different
     .setAmount(amount)
     .setPaymentMethod(PaymentMethodInfo(PaymentCategory.CARD))
     .build()
 
 // Refund transaction (same order)
 val refundRequest = RefundRequest.referencedBuilder()
-    .setTransactionRequestId("TXN001_REFUND")  // Different
+    .setTransactionRequestId(java.util.UUID.randomUUID().toString().replace("-", ""))  // Different
     .setOriginalTransactionId(originalTxnId)   // Reference original transaction
     .setAmount(refundAmount)
     .setPaymentMethod(PaymentMethodInfo(PaymentCategory.CARD))
@@ -1377,10 +1433,10 @@ Implement polling query mechanism for timeout scenarios.
 ```kotlin
 private fun handleTimeout(transactionRequestId: String) {
     queryTransactionWithPolling(transactionRequestId) { result ->
-        if (result.transactionStatus == "SUCCESS") {
-            handleSuccess(result)
-        } else {
-            showRetryDialog()
+        when {
+            result.isSuccess() -> handleSuccess(result)
+            result.isFailed() -> handleFailure(result)
+            else -> reconcileOriginalTransaction(transactionRequestId)
         }
     }
 }
@@ -1388,7 +1444,7 @@ private fun handleTimeout(transactionRequestId: String) {
 private fun queryTransactionWithPolling(
     transactionRequestId: String,
     attempt: Int = 1,
-    callback: (PaymentResponse) -> Unit
+    callback: (PaymentResult) -> Unit
 ) {
     if (attempt > 12) {
         // Exceeded 12 attempts (60 seconds)
@@ -1400,9 +1456,9 @@ private fun queryTransactionWithPolling(
     val query = QueryRequest().setTransactionRequestId(transactionRequestId)
     val client = TaplinkSDK.getClient()
     
-    client.query(query, object : PaymentCallback {
-        override fun onSuccess(result: PaymentResponse) {
-            if (result.transactionStatus == "PROCESSING") {
+    client.query(query, object : PaymentCallbackAdapter() {
+        override fun onSuccess(result: PaymentResult) {
+            if (result.isProcessing()) {
                 // Continue polling after 5 seconds
                 Handler(Looper.getMainLooper()).postDelayed({
                     queryTransactionWithPolling(transactionRequestId, attempt + 1, callback)
@@ -1413,7 +1469,7 @@ private fun queryTransactionWithPolling(
         }
         
         override fun onFailure(error: PaymentError) {
-            showErrorMessage("Query failed: ${error.message}")
+            runOnUiThread { showErrorMessage("Query failed: ${error.message}") }
         }
     })
 }
@@ -1426,17 +1482,9 @@ Provide friendly user feedback to enhance user experience.
 ```kotlin
 override fun onProgress(event: PaymentEvent) {
     runOnUiThread {
-        when (event.status) {
-            "PROCESSING" -> showProcessingAnimation("Processing...")
-            "WAITING_CARD" -> showCardPrompt("Please insert, swipe, or tap card")
-            "CARD_DETECTED" -> showCardPrompt("Card detected")
-            "READING_CARD" -> showProcessingAnimation("Reading card information")
-            "WAITING_PIN" -> showPinPrompt("Please enter PIN on payment terminal")
-            "WAITING_SIGNATURE" -> showSignaturePrompt("Please sign on payment terminal")
-            "WAITING_RESPONSE" -> showProcessingAnimation("Waiting for payment gateway response...")
-            "PRINTING" -> showProcessingAnimation("Printing receipt...")
-            "COMPLETED" -> hideAllPrompts()
-            "CANCEL" -> showCancelMessage("Transaction cancelled")
+        when (event) {
+            is PaymentEvent.SurchargeRemovalResolved -> dismissSurchargePrompt()
+            else -> updateProgressUI(event.eventMsg)
         }
     }
 }
@@ -1460,12 +1508,12 @@ override fun onProgress(event: PaymentEvent) {
 // receiptJson is always returned; use PrintReceipt.NONE if you want to self-print
 val request = SaleRequest.builder()
     .setReferenceOrderId("ORD-001")
-    .setTransactionRequestId("REQ_${System.currentTimeMillis()}")
+    .setTransactionRequestId(java.util.UUID.randomUUID().toString().replace("-", ""))
     .setAmount(AmountInfo.of(790L, "USD"))
     .setPrintReceipt(PrintReceipt.NONE)  // Optional: suppress Tapro printing
     .build()
 
-taplinkSDK.sale(request, object : PaymentCallback {
+TaplinkSDK.getClient().sale(request, object : PaymentCallback {
     override fun onSuccess(result: PaymentResult) {
         if (result.isSuccess()) {
             result.receiptJson?.let { json ->
@@ -1494,7 +1542,7 @@ taplinkSDK.sale(request, object : PaymentCallback {
             }
         }
     }
-    override fun onProgress(event: String, message: String) { }
+    override fun onProgress(event: PaymentEvent) { }
     override fun onFailure(error: PaymentError) { }
 })
 ```
@@ -1695,13 +1743,89 @@ TaplinkSDK.getTerminalInfo(object : TerminalInfoCallback {
 })
 ```
 
+## Store-and-Forward (SAF)
+
+SAF requires Tapro v1.0.6 or later on the payment terminal.
+
+SAF control calls require an active terminal connection and never switch terminals implicitly.
+Only `SALE` supports `safMode` on `SaleRequest` or `PaymentRequest`. Amounts use integer minor units.
+
+| Sale on Tapro v1.0.6 | Behavior |
+| --- | --- |
+| Offline mode disabled | The terminal processes the Sale online regardless of `safMode`. |
+| Offline mode enabled, `safMode` omitted or `ONLINE_ONLY` | The Sale stays online even if the online attempt fails. |
+| Offline mode enabled, `OFFLINE_ONLY` | The terminal checks security conditions and limits before accepting locally. |
+
+Tapro v1.0.6 does not trigger `PaymentCallback.onOfflineAcceptanceRequired` for Sale. If a terminal requests confirmation, respond once before `info.timeoutSeconds` expires. Omitting the override leaves the decision to the terminal policy.
+
+Enable Offline mode and check the terminal limits before running this example.
+
+```kotlin
+val client = TaplinkSDK.getClient()
+val sale = SaleRequest.builder()
+    .setReferenceOrderId("ORDER-1001")
+    .setTransactionRequestId(java.util.UUID.randomUUID().toString().replace("-", ""))
+    .setAmount(AmountInfo(BigDecimal("1250"), "USD"))
+    .setSafMode(SafMode.OFFLINE_ONLY)
+    .build()
+
+client.sale(sale, object : PaymentCallbackAdapter() {
+    override fun onSuccess(result: PaymentResult) {
+        if (result.safStatus == SafStatus.APPROVED && result.transactionStatus == null) {
+            // Local acceptance only. Reconcile by original ID after upload.
+            recordLocalAcceptance(result)
+        } else {
+            when {
+                result.isSuccess() -> recordApproval(result)
+                result.isProcessing() -> pollForFinalStatus(result)
+                result.isFailed() -> recordFailure(result)
+                else -> reconcileOriginalTransaction(sale.transactionRequestId)
+            }
+        }
+    }
+
+    override fun onFailure(error: PaymentError) {
+        if (error.code == "306") reconcileOriginalTransaction(sale.transactionRequestId)
+        else handleError(error)
+    }
+})
+```
+
+`getOfflineMode` / `setOfflineMode`, `getSafConfig` /
+`saveSafConfig`, `getSafUploadMode` / `setSafUploadMode`, `listSafPending`,
+`listSafTransactions`, `uploadSafTransaction`, `startSafUploadAll`, and
+`getSafUploadTask` are available from `TaplinkClient`. Call `registerSafResultCallback` with a `SafResultCallback` for
+one `onFinalResult(PaymentResult)` notification per original transaction ID. Single upload
+returns its own `PaymentResult` callback. Use query/task APIs after disconnection or timeout.
+Missing interface fields remain `null`. `safStatus` is `APPROVED` for local acceptance or
+`VOIDED` for confirmed local void. Query by original ID checks retained local records first.
+Final success or failure removes the local record after preserving its result. The pending
+list has six fields and backend history uses `PaymentResult`. Task progress has eight fields,
+including `items: List<PaymentResult>` and operation `errors`.
+Tapro attempts local-void cleanup before an eligible batch close and continues settlement
+when cleanup fails. The full field contract is in [API Reference](./API-REFERENCE.md#result-contract).
+
+Final-result deduplication retains one original transaction ID in memory for each delivered
+result during an active terminal subscription. Its memory use grows with that subscription's
+transaction count. Removing every listener for that terminal or retiring the session releases
+the retained IDs. Call `removeSafResultCallback()` when the
+listener's lifecycle ends, together with the application's normal connection cleanup.
+
 ## Version Information
 
-- **Current Version**: 1.0.10
+- **Current version**: [1.1.1](RELEASE-NOTES.md#v111)
 
 ### Changelog
 
-#### Unreleased
+#### v1.1.1
+
+- Added [SAF](#store-and-forward-saf), result-page control, signature Skip control, Sale tip adjustment, and percentage surcharges with debit-card confirmation.
+- Updated terminal readiness checks, USB detach handling, LAN takeover, and connection callback delivery.
+- Review the [migration checklist](RELEASE-NOTES.md#migrating-from-v110) for request IDs, SDK version reporting, nullable amounts, and model compatibility.
+
+#### v1.1.0
+
+- Added the timeout setter and improved LAN recovery. Fluent setters update the receiver. Use `copy()` when you need independent values.
 - **Fixed — terminal info errors**: the SDK no longer infers `GET_TERMINAL_INFO` support from a Tapro version or rewrites Tapro errors as synthetic `352`; the actual error code and message are preserved.
 
 #### v1.0.10
@@ -1784,7 +1908,7 @@ client.sale(request, object : PaymentCallbackAdapter() {
 ## Support
 
 For questions or suggestions, please contact:
-- Project Repository: https://github.com/sunbay-developer/taplink-sdk-android.git
+- Project Repository: https://github.com/sunbay-developer/sunbay-taplink-sdk-android.git
 - Technical Support: Contact SUNBAY technical support team
 
 ## License

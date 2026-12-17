@@ -15,6 +15,8 @@ import com.sunmi.tapro.taplink.communication.enums.InnerErrorCode
 import com.sunmi.tapro.taplink.communication.interfaces.AsyncServiceKernel
 import com.sunmi.tapro.taplink.communication.interfaces.ConnectionCallback
 import com.sunmi.tapro.taplink.communication.interfaces.InnerCallback
+import com.sunmi.tapro.taplink.communication.interfaces.recovery.UsbRecoveryPrerequisites
+import com.sunmi.tapro.taplink.communication.interfaces.recovery.UsbDisconnectEvidence
 import com.sunmi.tapro.taplink.communication.protocol.ProtocolParseResult
 import com.sunmi.tapro.taplink.communication.util.LogUtil
 import com.hoho.android.usbserial.driver.CdcAcmSerialDriver
@@ -31,6 +33,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.cancelChildren
 import kotlin.text.Charsets
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -114,6 +119,21 @@ class VSPClientKernel(
     private var targetDeviceName: String? = null
 
     /**
+     * SPEC-ESTABLISHED-RECOVERY-001 R8: the USB device the live session is bound to, and its serial
+     * number if readable with existing permission. VID/PID/bus path alone are insufficient; the
+     * serial is the reliable per-terminal anchor. Null serial => no trusted anchor => recovery fails
+     * closed rather than attaching to a different terminal.
+     */
+    @Volatile
+    private var connectedUsbDevice: UsbDevice? = null
+    private val usbDisconnectEvidence = UsbDisconnectEvidence()
+
+    override fun isUsbDeviceDetached(): Boolean = usbDisconnectEvidence.isDetached(usbManager, connectedUsbDevice)
+
+    @Volatile
+    private var connectedUsbSerial: String? = null
+
+    /**
      * Receive data buffer: temporarily stores incomplete JSON when USB CDC-ACM receives fragmented packets.
      * Complete JSON objects are extracted by [extractNextJsonObject] based on brace depth before passing to [dataReceiver].
      * It is only accessed within the dataReceiveJob coroutine, with no concurrent contention.
@@ -126,6 +146,16 @@ class VSPClientKernel(
     // Permission request broadcast receiver
     private val permissionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == UsbManager.ACTION_USB_DEVICE_DETACHED) {
+                val port = usbSerialPort
+                val callback = currentConnectionCallback
+                if (usbDisconnectEvidence.onDetached(readUsbDeviceFromPermissionIntent(intent), connectedUsbDevice)) {
+                    // Set physical evidence before either the status listener or callback sees loss.
+                    handleConnectionError(port, callback)
+                }
+                return
+            }
+            if (isRecoveryAttempt) return // Recovery never owns an authorization request.
             LogUtil.d(TAG, "USB permission broadcast received: ${intent.action}")
 
             if (permissionAction == intent.action) {
@@ -243,12 +273,17 @@ class VSPClientKernel(
             callback?.onError(InnerErrorCode.E202.code, InnerErrorCode.E202.description)
             return
         }
+        val sendingContext = currentCoroutineContext()
+        val (sendingPort, sendingCallback) = synchronized(this) {
+            sendingContext.ensureActive()
+            usbSerialPort to currentConnectionCallback
+        }
 
         try {
             val dataString = String(data)
             LogUtil.d(TAG, "VSP client sending data: $dataString (${data.size} bytes)")
             
-            usbSerialPort?.write(data, 1000) // 1 second timeout
+            sendingPort?.write(data, 1000) // 1 second timeout
             
             LogUtil.d(TAG, "VSP client data sent successfully: ${data.size} bytes")
 
@@ -257,7 +292,7 @@ class VSPClientKernel(
             callback?.onError(InnerErrorCode.E304.code, e.message ?: InnerErrorCode.E304.description)
             
             // Send failure may indicate connection lost
-            handleConnectionError()
+            handleConnectionError(sendingPort, sendingCallback)
         } catch (e: Exception) {
             LogUtil.e(TAG, "Unexpected error sending VSP client data: ${e.message}")
             callback?.onError(InnerErrorCode.E304.code, e.message ?: InnerErrorCode.E304.description)
@@ -278,13 +313,16 @@ class VSPClientKernel(
             LogUtil.w(TAG, "checkLinkAlive: not connected (status=$currentInnerConnectionStatus)")
             return false
         }
+        val probingPort = usbSerialPort
+        val probingCallback = currentConnectionCallback
 
         val waiter = CompletableDeferred<Boolean>()
         livenessWaiter = waiter
         return try {
             val sent = withSendLock {
+                if (usbSerialPort !== probingPort || currentConnectionCallback !== probingCallback) return@withSendLock false
                 try {
-                    usbSerialPort?.write(VspHandshake.REQ.toByteArray(Charsets.UTF_8), 1000)
+                    probingPort?.write(VspHandshake.REQ.toByteArray(Charsets.UTF_8), 1000)
                     true
                 } catch (e: Exception) {
                     LogUtil.e(TAG, "checkLinkAlive: failed to send probe: ${e.message}")
@@ -299,9 +337,9 @@ class VSPClientKernel(
                 LogUtil.w(TAG, "checkLinkAlive: no response within ${timeoutMs}ms, link presumed dead")
                 // Tear down the dead link so upstream reconnect logic can re-establish it, instead
                 // of every subsequent transaction paying the full probe timeout again.
-                handleConnectionError()
+                handleConnectionError(probingPort, probingCallback)
             }
-            alive
+            alive && usbSerialPort === probingPort && currentConnectionCallback === probingCallback
         } finally {
             if (livenessWaiter === waiter) {
                 livenessWaiter = null
@@ -319,24 +357,27 @@ class VSPClientKernel(
         livenessWaiter?.complete(false)
         livenessWaiter = null
 
+        dataReceiveJob?.cancel()
+        dataReceiveJob = null
+
+        // Clear receive buffer to avoid reading residual data from the previous connection after reconnecting
+        receiveBuffer.clear()
+
+        val retiredPort = usbSerialPort
+        val retiredConnection = usbConnection
+        usbSerialPort = null
+        usbConnection = null
+        usbSerialDriver = null
+        // A detached serial port may throw on close; always release the USB descriptor as well.
         try {
-            dataReceiveJob?.cancel()
-            dataReceiveJob = null
-
-            // Clear receive buffer to avoid reading residual data from the previous connection after reconnecting
-            receiveBuffer.clear()
-
-            usbSerialPort?.close()
-            usbSerialPort = null
-            
-            usbConnection?.close()
-            usbConnection = null
-            
-            usbSerialDriver = null
-            
-            LogUtil.d(TAG, "VSP client disconnected successfully")
+            retiredPort?.close()
         } catch (e: Exception) {
-            LogUtil.e(TAG, "Error during VSP client disconnect: ${e.message}")
+            LogUtil.e(TAG, "Error closing VSP serial port: ${e.message}")
+        }
+        try {
+            retiredConnection?.close()
+        } catch (e: Exception) {
+            LogUtil.e(TAG, "Error closing VSP USB connection: ${e.message}")
         }
         
         LogUtil.d(TAG, "=== VSP Client Disconnect Finished ===")
@@ -381,6 +422,7 @@ class VSPClientKernel(
      * Find the first Sunmi VSP device from connected USB devices (identify by interface name, not VID/PID).
      */
     private fun findVspUsbDevice(): UsbDevice? {
+        if (isRecoveryAttempt) return UsbRecoveryPrerequisites.select(usbManager, connectedUsbDevice, connectedUsbSerial).device
         for (device in usbManager.deviceList.values) {
             LogUtil.d(
                 TAG, "USB device: ${device.deviceName} " +
@@ -470,6 +512,7 @@ class VSPClientKernel(
             LogUtil.d(TAG, "VSP driver: ${targetDriver.javaClass.simpleName}, ports=${targetDriver.ports.size}")
 
             if (!usbManager.hasPermission(vspDevice)) {
+                if (isRecoveryAttempt) return false
                 LogUtil.d(TAG, "No permission for ${vspDevice.deviceName}, requesting...")
                 synchronized(this@VSPClientKernel) { pendingDevice = vspDevice }
                 try {
@@ -500,6 +543,7 @@ class VSPClientKernel(
      * Fix: Original implementation also uses getDefaultProber(); changed to custom prober here as well.
      */
     private suspend fun continueConnection(device: UsbDevice, connectionCallback: ConnectionCallback) {
+        if (isRecoveryAttempt || currentConnectionCallback !== connectionCallback) return
         try {
             val targetDriver = buildCustomProber(device).probeDevice(device)
             if (targetDriver == null) {
@@ -546,50 +590,47 @@ class VSPClientKernel(
      * Execute actual connection operation (already have permission)
      */
     private suspend fun continueConnectionInternal(targetDriver: UsbSerialDriver): Boolean {
-        return try {
-            val usbDevice = targetDriver.device
-            // Open USB device connection
-            val connection = usbManager.openDevice(usbDevice) ?: run {
-                LogUtil.e(TAG, "Failed to open USB device")
-                return false
-            }
-
-            // Get serial port (usually use first port)
-            if (targetDriver.ports.isEmpty()) {
-                LogUtil.e(TAG, "Driver has no ports available")
-                connection.close()
-                return false
-            }
-            
-            val port = targetDriver.ports[0]
-
-            // Open serial port
+        val ownerContext = currentCoroutineContext()
+        val ownerCallback = currentConnectionCallback
+        var connection: UsbDeviceConnection? = null
+        var port: UsbSerialPort? = null
+        var published = false
+        try {
+            ownerContext.ensureActive()
+            val device = targetDriver.device
+            connection = usbManager.openDevice(device) ?: return false
+            ownerContext.ensureActive()
+            port = targetDriver.ports.firstOrNull() ?: return false
             port.open(connection)
-            
-            // Save connection reference
-            usbConnection = connection
-
-            // Set serial port parameters
             port.setParameters(baudRate, dataBits, stopBits, parity)
-
-            usbSerialPort = port
-            usbSerialDriver = targetDriver
-
-            // Discard bytes the peer left in the link FIFO during its previous session (typically
-            // ##TAPLINK_HSK_REQ## re-sent every second by Tapro and never read). Handshake markers
-            // carry no session id, so without this the receive loop would immediately read a stale
-            // REQ and declare the handshake verified while the peer's port may still be closed —
-            // the first business frame sent afterwards is then lost on the wire (Tapro shows
-            // "connected" while the SDK reports 351 three seconds later).
-            drainStaleRxBytes()
-
-            LogUtil.d(TAG, "VSP client connected to: ${usbDevice.deviceName}")
-            LogUtil.d(TAG, "Serial parameters: baudRate=$baudRate, dataBits=$dataBits, parity=$parity, stopBits=$stopBits")
-
-            true
+            drainStaleRxBytes(port)
+            val serial = readUsbSerialIfPermitted(device)
+            // Native USB calls can return after cancellation. Publish only this attempt's resources,
+            // under the same lock that retires them; never overwrite a successor's descriptor.
+            synchronized(this) {
+                ownerContext.ensureActive()
+                if (currentConnectionCallback !== ownerCallback) throw CancellationException("Retired VSP open")
+                usbConnection = connection
+                usbSerialPort = port
+                usbSerialDriver = targetDriver
+                connectedUsbDevice = device
+                connectedUsbSerial = serial
+                usbDisconnectEvidence.onConnected()
+                published = true
+            }
+            return true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            ownerContext.ensureActive()
+            if (currentConnectionCallback !== ownerCallback) throw CancellationException("Retired VSP open")
             LogUtil.e(TAG, "Failed to establish VSP connection: ${e.message}")
-            false
+            return false
+        } finally {
+            if (!published) {
+                runCatching { port?.close() }
+                runCatching { connection?.close() }
+            }
         }
     }
 
@@ -627,6 +668,7 @@ class VSPClientKernel(
      * when its blocked [UsbSerialPort.read] throws IOException after the old port is closed.
      */
     private suspend fun awaitVspHandshake(): Boolean {
+        currentCoroutineContext().ensureActive()
         val waiter = CompletableDeferred<Unit>()
         handshakeWaiter = waiter
         // Re-evaluate causality for every attempt; never inherit the previous connection's flag.
@@ -648,7 +690,7 @@ class VSPClientKernel(
             false
         } finally {
             handshakeReqJob?.cancel()
-            handshakeWaiter = null
+            if (handshakeWaiter === waiter) handshakeWaiter = null
             if (!waiter.isCompleted) {
                 waiter.cancel(CancellationException("VSP handshake abandoned"))
             }
@@ -691,15 +733,18 @@ class VSPClientKernel(
      */
     private fun startDataReceive(handshakeWaiter: CompletableDeferred<Unit>?) {
         dataReceiveJob?.cancel()
+        val receivingPort = usbSerialPort ?: return
+        val receivingCallback = currentConnectionCallback
         dataReceiveJob = scope.launch {
             receiveBuffer.clear()
             val buffer = ByteArray(16384)
 
             LogUtil.d(TAG, "Starting VSP client data receive loop...")
             
-            while (isActive && isVspReceiveLoopActive()) {
+            while (isActive && usbSerialPort === receivingPort && isVspReceiveLoopActive()) {
                 try {
-                    val bytesRead = usbSerialPort?.read(buffer, 1000) ?: 0
+                    val bytesRead = receivingPort.read(buffer, 1000)
+                    if (!isActive || usbSerialPort !== receivingPort || currentConnectionCallback !== receivingCallback) break
 
                     if (bytesRead > 0) {
                         // Any inbound byte proves the server is alive; unblock a pending liveness probe.
@@ -742,21 +787,25 @@ class VSPClientKernel(
                         processIncomingPayload(data)
                     }
                 } catch (e: IOException) {
+                    if (!isActive || usbSerialPort !== receivingPort || currentConnectionCallback !== receivingCallback) break
                     LogUtil.e(TAG, "Error receiving VSP client data: ${e.message}")
                     if (currentInnerConnectionStatus == InnerConnectionStatus.CONNECTING) {
                         handshakeWaiter?.completeExceptionally(e)
                     }
                     if (currentInnerConnectionStatus == InnerConnectionStatus.CONNECTED) {
-                        handleConnectionError()
+                        handleConnectionError(receivingPort, receivingCallback)
                     }
                     break
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
+                    if (!isActive || usbSerialPort !== receivingPort || currentConnectionCallback !== receivingCallback) break
                     LogUtil.e(TAG, "Unexpected error in VSP client receive loop: ${e.message}")
                     if (currentInnerConnectionStatus == InnerConnectionStatus.CONNECTING) {
                         handshakeWaiter?.completeExceptionally(e)
                     }
                     if (currentInnerConnectionStatus == InnerConnectionStatus.CONNECTED) {
-                        handleConnectionError()
+                        handleConnectionError(receivingPort, receivingCallback)
                     }
                     break
                 }
@@ -834,8 +883,7 @@ class VSPClientKernel(
      * Draining is safe: a live peer re-sends REQ every [VspHandshake.DEFAULT_INTERVAL_MS], and the
      * client drives its own REQ as well, so at most one round is delayed.
      */
-    private fun drainStaleRxBytes() {
-        val port = usbSerialPort ?: return
+    private fun drainStaleRxBytes(port: UsbSerialPort) {
         val buffer = ByteArray(DRAIN_BUFFER_SIZE)
         var discarded = 0
         var rounds = 0
@@ -893,33 +941,32 @@ class VSPClientKernel(
     /**
      * Handle connection error
      */
-    private fun handleConnectionError() {
-        LogUtil.w(TAG, "VSP client connection error detected")
+    private fun handleConnectionError() = handleConnectionError(usbSerialPort, currentConnectionCallback)
 
-        if (currentInnerConnectionStatus == InnerConnectionStatus.CONNECTED) {
-            updateStatus(InnerConnectionStatus.ERROR)
-            notifyConnectionDisconnected(
-                InnerErrorCode.E232.code,
-                "VSP client connection error"
-            )
-
-            // Release the underlying USB resources IMMEDIATELY on link loss (e.g. cable unplugged),
-            // instead of deferring cleanup to the next connect(). If the old port / connection /
-            // receive loop are left open, the NEXT connection attempt to the same or a different
-            // device fails to open the serial port (or races the still-running receive loop) — this
-            // is the "first connect after replug/device-switch fails, second succeeds" symptom, the
-            // second connect only working because it triggers a disconnect() on the stale kernel.
-            // performDisconnect() closes the port/connection, cancels the receive job, clears the
-            // buffer and resets the handshake flag. It does not change status, so we move the kernel
-            // to DISCONNECTED afterwards, which also lets TaplinkServiceKernel reuse this kernel
-            // cleanly on the next connect.
-            try {
-                performDisconnect()
-            } catch (e: Exception) {
-                LogUtil.e(TAG, "Error releasing VSP resources after connection error: ${e.message}")
-            }
-            updateStatus(InnerConnectionStatus.DISCONNECTED)
+    private fun handleConnectionError(faultedPort: UsbSerialPort?, faultedCallback: ConnectionCallback?) {
+        val notifyStatus = synchronized(this) {
+            if (currentInnerConnectionStatus != InnerConnectionStatus.CONNECTED ||
+                usbSerialPort !== faultedPort || currentConnectionCallback !== faultedCallback) return
+            LogUtil.w(TAG, "VSP client connection error detected")
+            // Serialize teardown with duplicate faults and explicit reconnect. In particular, a
+            // second fault must not publish DISCONNECTED while the first is still closing USB.
+            // Common cleanup also unregisters the receiver: base disconnect skips an inactive kernel.
+            scope.coroutineContext.cancelChildren()
+            cleanupCommonResources()
+            prepareStatusChange(InnerConnectionStatus.DISCONNECTED)
         }
+        notifyStatus?.invoke()
+        faultedCallback?.onDisconnected(InnerErrorCode.E232.code, "VSP client connection error")
+    }
+
+    override fun disconnect() {
+        val notifyStatus = synchronized(this) {
+            if (currentInnerConnectionStatus == InnerConnectionStatus.DISCONNECTED) return
+            scope.coroutineContext.cancelChildren()
+            cleanupCommonResources()
+            prepareStatusChange(InnerConnectionStatus.DISCONNECTED)
+        }
+        notifyStatus?.invoke()
     }
 
     // ==================== Utility Methods ====================
@@ -932,7 +979,7 @@ class VSPClientKernel(
             val uri = android.net.Uri.parse(protocol)
             uri.getQueryParameter("device")
         } catch (e: Exception) {
-            LogUtil.w(TAG, "Failed to extract device name from protocol: $protocol")
+            LogUtil.w(TAG, "Failed to extract device name from protocol (${protocol.length} char(s))")
             null
         }
     }
@@ -1015,7 +1062,7 @@ class VSPClientKernel(
                 ContextCompat.registerReceiver(
                     context,
                     permissionReceiver,
-                    IntentFilter(permissionAction),
+                    IntentFilter(permissionAction).apply { addAction(UsbManager.ACTION_USB_DEVICE_DETACHED) },
                     ContextCompat.RECEIVER_EXPORTED
                 )
                 usbPermissionReceiverRegistered = true
@@ -1084,12 +1131,59 @@ class VSPClientKernel(
         return usbManager.hasPermission(device)
     }
 
+    // SPEC-ESTABLISHED-RECOVERY-001 R8/R14 — VSP recovery identity + non-interactive prerequisite.
+
+    /** Read the USB serial number only when permission already exists; never prompts. */
+    private fun readUsbSerialIfPermitted(device: UsbDevice): String? {
+        return try {
+            if (!usbManager.hasPermission(device)) null else device.serialNumber
+        } catch (e: Exception) {
+            LogUtil.w(TAG, "Unable to read USB serial: ${e.message}")
+            null
+        }
+    }
+
+    /** The captured USB serial is the reliable VSP terminal anchor; null => no trusted anchor (R8). */
+    override fun captureTerminalIdentity():
+        com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity? {
+        val serial = connectedUsbSerial
+        return if (serial.isNullOrBlank()) null
+        else com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity(serial)
+    }
+
+    /**
+     * Recovery succeeds only when the rebuilt link's device exposes the SAME serial. VID/PID/bus path
+     * alone are insufficient and a missing serial fails closed (R8).
+     */
+    override suspend fun validateRecoveredIdentity(
+        expected: com.sunmi.tapro.taplink.communication.interfaces.recovery.TerminalIdentity
+    ): Boolean {
+        if (!expected.isReliable) return false
+        val device = connectedUsbDevice ?: return false
+        val current = readUsbSerialIfPermitted(device)
+        return !current.isNullOrBlank() && current == expected.anchor
+    }
+
+    /**
+     * Non-interactive prerequisite (R14): recovery may proceed only with EXISTING USB permission. A
+     * missing permission is reported as Denied — the coordinator ends with one terminal disconnect
+     * and the requestPermission branch is never reached.
+     */
+    override fun evaluateRecoveryPrerequisite():
+        com.sunmi.tapro.taplink.communication.interfaces.recovery.RecoveryPrereqResult =
+        UsbRecoveryPrerequisites.select(usbManager, connectedUsbDevice, connectedUsbSerial).result
+
+
     /**
      * Manually request device permission
      * 
      * Note: This method will update the current connection callback, if a connection process is in progress, it may affect the current connection
      */
     fun requestPermissionForDevice(device: UsbDevice, callback: ConnectionCallback) {
+        if (isRecoveryAttempt) {
+            callback.onDisconnected(InnerErrorCode.E252.code, "USB permission required (authorization-required)")
+            return
+        }
         registerUsbPermissionReceiverIfNeeded()
         synchronized(this) {
             pendingDevice = device

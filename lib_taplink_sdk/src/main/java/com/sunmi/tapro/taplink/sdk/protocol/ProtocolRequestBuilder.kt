@@ -1,5 +1,7 @@
 package com.sunmi.tapro.taplink.sdk.protocol
 
+import com.sunmi.tapro.taplink.sdk.BuildConfig
+import org.json.JSONObject
 import com.sunmi.tapro.taplink.sdk.model.base.BasicRequest
 import com.sunmi.tapro.taplink.sdk.model.request.PaymentRequest
 import com.sunmi.tapro.taplink.sdk.util.SignUtil
@@ -20,6 +22,11 @@ import java.util.*
 object ProtocolRequestBuilder {
 
     private const val TAG = "ProtocolRequestBuilder"
+
+    private val VERSIONED_ACTIONS = setOf(
+        "SALE", "REFUND", "VOID", "AUTH", "POST_AUTH", "INCREMENT_AUTH", "FORCED_AUTH",
+        "TIP_ADJUST", "BATCH_CLOSE", "QUERY"
+    )
 
     private val TIMESTAMP_FORMAT = SimpleDateFormat("yyyyMMddHHmmssSSS", Locale.US)
 
@@ -46,13 +53,26 @@ object ProtocolRequestBuilder {
         secretKey: String,
         appToAppMode: String? = null,
         connectionMode: String? = null,
-        requestTimeoutMillis: Long? = null
+        actionOverride: String? = null,
+        traceIdOverride: String? = null,
+        requestTimeoutMillis: Long? = null,
+        resultDisplay: String? = null
     ): BasicRequest {
         try {
-            val action = getActionByRequest(request)
+            val action = actionOverride ?: getActionByRequest(request)
 
             val bizData = TaplinkJsonBridge.toJsonObject(request)
+            if (request is PaymentRequest) {
+                applySaleTipAdjustment(bizData, request, action)
+                applySurchargeConfig(bizData, request, action)
+            }
             bizData.put("appId", appid)
+            // SPEC-SDK-VERSION-001 R1/R3: collect on owned JSON before HMAC signing.
+            if (request is PaymentRequest && action.uppercase(Locale.ROOT) in VERSIONED_ACTIONS) {
+                val deviceInfo = bizData.optJSONObject("deviceInfo") ?: JSONObject()
+                deviceInfo.put("sdkVersion", BuildConfig.VERSION_NAME)
+                bizData.put("deviceInfo", deviceInfo)
+            }
             // App-to-App processing mode (CUSTOM / HEADLESS) is carried in bizData so Tapro can
             // decide the per-connection foreground/headless flow. Exclusive to APP_TO_APP mode.
             if (!appToAppMode.isNullOrBlank()) {
@@ -67,11 +87,17 @@ object ProtocolRequestBuilder {
             if (requestTimeoutMillis != null) {
                 bizData.put("requestTimeout", requestTimeoutMillis)
             }
+            // SPEC-SDK-RESULT-DISPLAY-001 R3/R4/R5: transaction frames carry SKIP or AUTO so the Host
+            // can skip or show its result page; null (control/sub-screen frames) omits the key.
+            // Written into the owned bizData before HMAC signing, same layer as connectionMode.
+            if (!resultDisplay.isNullOrBlank()) {
+                bizData.put("resultDisplay", resultDisplay)
+            }
 
             val bizDataStr = bizData.toString()
 
             val timestamp = getCurrentTimestamp()
-            val traceId = generateTraceId()
+            val traceId = traceIdOverride ?: generateTraceId()
 
             val signData = buildSignData(version, timestamp, action, bizDataStr, traceId)
             val appSign = SignUtil.generateHMACSHA256(signData, secretKey)
@@ -87,6 +113,39 @@ object ProtocolRequestBuilder {
         } catch (e: Exception) {
             LogUtil.e(TAG, "Failed to convert request to BasicRequest: ${e.message}")
             throw RequestConvertException("Failed to convert request", e)
+        }
+    }
+
+    /**
+     * SPEC-SDK-SURCHARGE-RATE-001 R4: the rate is signed as a decimal string, never a JSON number,
+     * and is only written when the request config is the effective source. Only SALE carries it.
+     */
+    private fun applySurchargeConfig(bizData: JSONObject, request: PaymentRequest, action: String) {
+        val config = request.surchargeConfig
+        if (config == null || !action.equals("SALE", ignoreCase = true)) {
+            bizData.remove("surchargeConfig")
+            return
+        }
+        val wire = JSONObject().put("useHostConfig", config.useHostConfig)
+        val rate = config.surchargeRate
+        if (!config.useHostConfig && rate != null) {
+            wire.put("surchargeRate", rate.toPlainString())
+        }
+        bizData.put("surchargeConfig", wire)
+    }
+
+    private fun applySaleTipAdjustment(bizData: JSONObject, request: PaymentRequest, action: String) {
+        val config = request.tipConfig ?: return
+        val isSale = action.equals("SALE", ignoreCase = true)
+        if (config.isAdjustmentOnly) {
+            val flag = config.allowTipAdjustment
+            if (isSale && flag != null) {
+                bizData.put("tipConfig", JSONObject().put("allowTipAdjustment", flag))
+            } else {
+                bizData.remove("tipConfig")
+            }
+        } else if (!isSale) {
+            bizData.optJSONObject("tipConfig")?.remove("allowTipAdjustment")
         }
     }
 

@@ -2,6 +2,8 @@ package com.sunmi.tapro.taplink.sdk.callback
 
 import com.sunmi.tapro.taplink.sdk.error.PaymentError
 import com.sunmi.tapro.taplink.sdk.model.common.PaymentEvent
+import com.sunmi.tapro.taplink.sdk.model.common.OfflineAcceptanceInfo
+import com.sunmi.tapro.taplink.sdk.model.common.SurchargeRemovalInfo
 import com.sunmi.tapro.taplink.sdk.model.response.PaymentResult
 
 /**
@@ -23,6 +25,39 @@ import com.sunmi.tapro.taplink.sdk.model.response.PaymentResult
  * @since 2025-01-XX
  */
 interface PaymentCallback {
+
+    /**
+     * Requests an optional merchant decision before an online-first sale is stored offline.
+     *
+     * The default implementation intentionally does nothing, leaving the decision to Tapro's
+     * configured default policy. Calls to [OfflineAcceptanceDecision.accept] or
+     * [OfflineAcceptanceDecision.reject] are one-shot and expire after [OfflineAcceptanceInfo.timeoutSeconds].
+     * This callback may run on a background thread.
+     */
+    fun onOfflineAcceptanceRequired(
+        info: OfflineAcceptanceInfo,
+        decision: OfflineAcceptanceDecision
+    ) = Unit
+
+    /**
+     * Tapro detected a Debit card on a SALE that carries a surcharge (semi-integrated mode).
+     *
+     * Return `true` only if this app will show its own prompt and answer through [decision]. Tapro then
+     * keeps its terminal dialog open as well and starts a shared confirmation window of
+     * [SurchargeRemovalInfo.timeoutSeconds]: whichever side answers first is applied, near-simultaneous
+     * answers are resolved by the one Tapro receives last, and no answer cancels the transaction.
+     * [PaymentEvent.SurchargeRemovalResolved] is delivered through [onProgress] with the applied outcome
+     * so the app can close its prompt.
+     *
+     * The default returns `false`: only the Tapro terminal dialog is used, without a window.
+     * `reject()` and a timeout use the same cancellation as the terminal dialog; no new error code.
+     *
+     * This callback may run on a background thread; switch to the main thread before updating UI.
+     */
+    fun onSurchargeRemovalRequired(
+        info: SurchargeRemovalInfo,
+        decision: SurchargeRemovalDecision
+    ): Boolean = false
 
     /**
      * Transaction progress update.
@@ -80,3 +115,23 @@ interface PaymentCallback {
 
 }
 
+/**
+ * One-shot response handle for [PaymentCallback.onSurchargeRemovalRequired].
+ *
+ * Only the first call counts. Calls are ignored once the window has expired or once the terminal
+ * dialog has already been answered; in that case [PaymentEvent.SurchargeRemovalResolved] reports the
+ * outcome that Tapro applied.
+ */
+interface SurchargeRemovalDecision {
+    /** Remove the surcharge and continue the transaction. */
+    fun accept()
+
+    /** Cancel the transaction. The result arrives through [PaymentCallback.onSuccess] as cancelled. */
+    fun reject()
+}
+
+/** One-shot response handle for [PaymentCallback.onOfflineAcceptanceRequired]. */
+interface OfflineAcceptanceDecision {
+    fun accept()
+    fun reject()
+}

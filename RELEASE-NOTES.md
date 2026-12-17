@@ -10,6 +10,7 @@ Releases are listed newest first. Each entry highlights what changed for integra
 
 ## Contents
 
+- [v1.1.1](#v111) — Store-and-Forward (SAF), resultDisplay, surcharge rate, signature Skip, and connection recovery fixes
 - [v1.1.0](#v110) — Timeout configuration, GET_TERMINAL_INFO error passthrough, and LAN reconnect fixes
 - [v1.0.10](#v1010) — Explicit connection selection, dependency-free JSON, and reconnect hardening
 - [v1.0.9](#v109) — CROSS_DEVICE / ON_DEVICE integration modes, `CrossDeviceStrategy`, Sub_Screen mode, `getTerminalInfo()`, LAN & cable stability fixes
@@ -26,18 +27,202 @@ Releases are listed newest first. Each entry highlights what changed for integra
 
 ---
 
+## v1.1.1
+
+**Released 2026-12-15** · SDK `1.1.1` (build code 19).
+
+This version adds Store-and-Forward (SAF), result-page and signature controls, per-Sale tip adjustment and surcharge rates. It also changes how the SDK prepares payments and recovers connections. See the [integration guide](README.md) for examples.
+
+### Migrating from v1.1.0
+
+1. Update the dependency to `com.sunmi:sunbay-taplink-sdk-android:1.1.1`. Pair with Tapro v1.0.6 for the terminal features below.
+2. Keep `ResultDisplay.AUTO` to show the result page. To skip it, call `config.setResultDisplay(ResultDisplay.SKIP)` before `TaplinkSDK.init(context, config)`.
+3. Remove assignments to `DeviceInfo.sdkVersion`. Set `appVersion` for your own application. Generate a fresh 1–32 character ID for each new transaction, for example `java.util.UUID.randomUUID().toString().replace("-", "")`. For Abort, pass the original ID only.
+4. Handle nullable amount fields. For SAF, distinguish local acceptance (`safStatus = APPROVED`, `transactionStatus = null`) from final approval. Tapro v1.0.6 keeps an omitted `safMode` online. For offline acceptance, enable Offline mode and explicitly request `OFFLINE_ONLY`.
+5. Handle confirmed USB removal and LAN takeover as final disconnects. Preserve submitted payment IDs. On timeout `306`, query the original ID before deciding whether to retry. For retries after `307` or `308`, generate a new ID.
+
+### 🚀 New — Store-and-Forward (SAF)
+
+- Added terminal SAF configuration and status APIs on `TaplinkClient`: offline mode, SAF limits, and `AUTO` / `MANUAL` upload mode.
+- Added `SaleRequest.safMode` (`ONLINE_ONLY` / `OFFLINE_ONLY`) and compatible
+  `PaymentRequest.safMode`. Other transaction actions reject this field as an invalid parameter.
+- Added offline-acceptance confirmation through the default
+  `PaymentCallback.onOfflineAcceptanceRequired(...)` method. The decision is one-shot and expires;
+  applications that do not override it leave the choice to Tapro's terminal policy. Current Tapro
+  keeps Sale requests without `safMode` online, so this callback has no active Sale trigger yet.
+- Added a six-field `SafPendingItem` local list and backend transaction history with
+  `PaymentResult`. History filters use `transactionStatus`.
+- Sale, query, single upload, task items, history, and final notifications share
+  `PaymentResult`. `safStatus` records `APPROVED` local acceptance or `VOIDED` local void.
+  Interface transaction status, result codes, timestamps, and credentials preserve their
+  actual values. Missing optional fields remain absent in JSON and `null` in the SDK.
+- Upload tasks expose eight fields including `finalCount`, `pendingCount`, final
+  `PaymentResult` items, and operation errors. Each original transaction gets one
+  `onFinalResult(PaymentResult)` notification plus its independent single-upload response.
+- Query by original request ID checks retained local SAF first, then the existing backend.
+  Unknown upload outcomes retain the original ID and terminal for query recovery. Final
+  success and failure remove the local record after preserving the authoritative response.
+- Confirmed local voids remain queryable until Tapro's pre-settlement cleanup. An eligible
+  batch close proceeds to the gateway even if cleanup fails.
+- Error `317` blocks batch close. Inspect `PaymentError.safPendingSummary`, upload pending items or void eligible local transactions, then retry batch close with the original batch request ID. Keep the upload recovery identifiers.
+- The first public SAF contract replaces the earlier candidate SAF-only models and fields.
+  Published ordinary payment constructor, copy, Java, and Kotlin signatures remain verified.
+
+### 💥 Behavior changes at a glance
+
+| Change | Effect | Action |
+|---|---|---|
+| `TaplinkConfig.resultDisplay` defaults to `AUTO` | Host (Tapro) result page is shown by default | Call `setResultDisplay(ResultDisplay.SKIP)` before `TaplinkSDK.init` if you want to skip the result page |
+| `DeviceInfo.sdkVersion` is SDK-managed | Custom values are ignored | Remove custom assignments; use `appVersion` |
+| Request-ID length | `transactionRequestId` longer than 32 characters is rejected locally (`302`) | Keep IDs within 32 characters |
+| Physical USB detach | Reports `onDisconnected(213)` immediately | Handle 213 as final |
+| Several request/config/model classes are no longer Kotlin data classes | `KClass.isData` is `false` | `copy`, `componentN`, `equals`, `hashCode`, `toString` and JVM signatures are retained; no action for most integrators |
+| `TransactionAmount` core fields became nullable | `priceCurrency`, `transAmount`, and `orderAmount` are now nullable (`? = null`) | Add null checks in Kotlin callers reading these fields from partial or SAF responses |
+
+### 🧭 Compatibility with earlier versions
+
+- Existing single-device calls (`TaplinkSDK.init/connect/disconnect`, `TaplinkClient` requests, `execute`) keep their signatures.
+- `TaplinkConfig`, `PaymentRequest`, `AbortRequest`, `BatchCloseRequest`, `SignatureConfig`, `DeviceInfo` and related models were converted from data classes to regular classes to support new fields; published constructors, `copy(...)`, `component1..n`, Kotlin and Java signatures are preserved and checked by the compatibility tests against the 1.1.0 consumer jar.
+- `PaymentError` gains optional fields (`safPendingBlocked`, `safPendingSummary`, `operationId`, `uploadTaskId`, `terminalSn`); the published constructor is retained.
+- `TransactionAmount.priceCurrency`, `transAmount`, and `orderAmount` are now nullable (`null` by default) to avoid deserialization failures on partial or SAF responses.
+- Verified: the demo `app-compose` code from the 1.1.0 line and the `main` branch `app` / `app-compose` / `app-saf` modules compile against the 1.1.1 SDK without source changes.
+
+### 🚀 New — Sale tip adjustment
+
+- `TipConfig(allowTipAdjustment = true)` and the Java/Kotlin fluent setter control the Sale adjustment policy. The SDK signs explicit true and false and omits an unspecified switch. Tapro terminals that support sign-in policy use the sign-in setting when `useHostConfig = true` and the request switch otherwise. The terminal omits the processor field when the selected source has no value. Older terminals that support only the per-Sale switch use the request value in both modes. Only a switch without collection options can accompany `amount.tipAmount`. Requires a compatible Tapro.
+
+### 🚀 New — Sale surcharge rate mode
+
+- 🚀 `SurchargeConfig(useHostConfig, surchargeRate)` with `SaleRequest.Builder.setSurchargeConfig(...)` / `PaymentRequest.setSurchargeConfig(...)` lets a SALE send a surcharge **rate** instead of an amount. `surchargeRate` is a percentage (`BigDecimal("3.5")` = 3.5%) and is signed as a decimal string. With `useHostConfig = true` Tapro uses the surcharge rate configured on the terminal and `surchargeRate` is ignored.
+- Tapro 1.0.6 calculates the surcharge as `(orderAmount + taxAmount + customFee)` (minor units) × rate, rounded down to a whole minor unit, and returns it in the result `amount.surchargeAmount`; the result total includes it. Amount mode and an explicit zero surcharge amount keep priority. When the terminal has no surcharge rate configured or the result is 0, no surcharge is applied and the sale continues. Neither the SDK nor Tapro enforces a rate cap; integrators remain responsible for a lawful rate.
+- `surchargeConfig` is mutually exclusive with `amount.surchargeAmount` (a value of 0 also counts as set), only SALE accepts it, and `useHostConfig = false` requires a rate greater than 0. Violations are rejected locally (`TransactionRequestValidationException` from `SaleRequest.Builder.build()`, `302` from `execute()`). Amount mode and `PostAuthRequest.surchargeAmount` are unchanged; no new error codes.
+- 🚀 `PaymentCallback.onSurchargeRemovalRequired(info, decision): Boolean` (default `false`). When Tapro detects a Debit card on a surcharged SALE, return `true` to show your own prompt and answer through `SurchargeRemovalDecision.accept()` (remove the surcharge and continue) or `reject()` (cancel). The Tapro terminal dialog stays open; the side that answers first is applied, the other answer is ignored, and no answer within `info.timeoutSeconds` (60) cancels the sale. `PaymentEvent.SurchargeRemovalResolved` (outcome and `resolvedBy`) is delivered through `onProgress` so you can close your prompt. Returning `false` keeps the terminal dialog only, without a window. Callbacks may run on a background thread. Cloud mode uses the terminal dialog only.
+- 🔧 Additive API only: published constructors, `copy(...)` and `componentN` of `PaymentRequest` / `SaleRequest` are unchanged; `surchargeConfig` is a separate property included in `equals`/`hashCode`/`toString` and snapshotted at submission.
+- Requires Tapro 1.0.6; older Tapro builds ignore `surchargeConfig`. Tapro 1.0.6 also records card type during `Auth` so `PostAuth` (Capture) removes Debit card surcharge consistently.
+
+### 🚀 New — Signature page Skip button
+
+- 🚀 `SignatureConfig.allowSkip` (`Boolean?`, default `null`) controls the **Skip** button on the Tapro on-screen signature page. Set it with the chainable `setAllowSkip(...)` from Kotlin or Java, e.g. `SignatureConfig.onScreen().setAllowSkip(false)`. `null` or `true` shows Skip; `false` hides Skip and blocks the back key, so the cardholder must sign.
+- It only controls the button. Whether a signature is captured, where, and above which amount is unchanged (`useHostConfig`, `entryLocation`, `threshold`, or the host configuration). It applies the same way with `useHostConfig = true`; when no on-screen signature page is shown it has no effect. Validation and supported request types (Sale, Auth, non-referenced Refund) are unchanged; no new error codes.
+- With `false`, a cardholder who cannot or will not sign keeps the terminal on the signature page: ABORT is rejected at that stage and restarting the terminal is the only way out, with no guarantee about the transaction state afterwards. A SAF (offline) sale left unsigned is discarded on restart and is not forwarded. On timeout (306) call `query()` before deciding; never resend. When retrying after 307/308 with a new `transactionRequestId`, set `allowSkip` again. Tapro treats any JSON value other than `true`/`false` as not set.
+- Effective from Tapro 1.0.6; earlier Tapro versions ignore it. The SDK does not check the Tapro version.
+- 🔧 `SignatureConfig` is now a regular class instead of a data class. The published constructors, `copy(...)`, `component1..3`, static factories and their JVM signatures are retained (checked against the previous build); `equals`/`hashCode`/`toString` include `allowSkip`, and are unchanged when it is `null`. Kotlin reflection `isData` is now `false`. The SDK snapshots `signatureConfig` when a request is submitted, so later `setAllowSkip` calls do not affect it.
+-
+
+### 🚀 New — Result page display (resultDisplay)
+
+- 🚀 `TaplinkConfig.resultDisplay` (`ResultDisplay.AUTO` / `ResultDisplay.SKIP`, chainable `setResultDisplay`) controls whether the Host (Tapro) shows its transaction result page. It is snapshotted at `TaplinkSDK.init` like `timeout`, applies to every transaction request of that SDK instance, and there is no per-request override.
+- 🚀 The default is `AUTO`: integrators that do not configure it keep showing the Host result page. To skip the Host result page, call `TaplinkConfig(...).setResultDisplay(ResultDisplay.SKIP)` before `TaplinkSDK.init`. With `SKIP` the Host hides result content, finishes printing (including the reprint dialog), waits for card removal, and only then navigates away and returns the final result.
+- 🔧 Transaction requests always carry `resultDisplay` in `bizData` (`"AUTO"` or `"SKIP"`); control and sub-screen frames do not. Older Hosts ignore the unknown key and keep showing the result page.
+- Callback semantics, error codes and amounts are unchanged; `onSuccess` still does not mean approved, so keep checking `isSuccess()` / `isProcessing()` / `isFailed()`.
+-
+
+### 💥 Changed — SDK version reporting
+
+- SDK transaction requests automatically include the initiating SDK build version at `deviceInfo.sdkVersion`, before signing.
+- 💥 `DeviceInfo.sdkVersion` is SDK-managed and read-only. Legacy constructor/copy version inputs and the deprecated `setSdkVersion` method retain their signatures but have no effect. Remove custom version assignments; use `appVersion` for the integrator app version.
+- Tapro must preserve the received version independently of its own SDK dependency and forward it at `reqHead.semiIntegratedAppInfo.sdkVersion`. Upgrade Host handling before adopting the changed model; preserve original metadata for delayed SAF uploads.
+-
+
+### 🔧 Improved — Pre-payment initialization
+
+- When a connected terminal (ON_DEVICE / APP_TO_APP, LAN, CABLE, or SUB_SCREEN) reports NOT_READY, the SDK now sends one internal INIT before sending a payment. The original payment is sent once only after successful initialization and a fresh terminal-state confirmation. Already-ready terminals retain the direct payment path.
+- Initialization failures return the Host error through the original payment callback. Preparation has a separate 60-second budget, including a state confirmation of at most 10 seconds. Expiry returns `212` with `Tapro initialization timed out`; a confirmed unavailable terminal after INIT returns `307` with `Terminal not ready after initialization`.
+- Concurrent requests for the same terminal retain `305`. Disconnect, SDK reinitialization and session replacement clean up unsent preparation with `213`; late results cannot submit the old payment. Payment requests and INIT are not automatically replayed.
+- Requires Tapro 1.0.6 for initialization and state confirmation. Submitted payment timeout behavior remains unchanged.
+
+### 🐛 Fixed — Prompt USB disconnect notification
+
+- Fixed VSP disconnect cleanup running after recovery had opened a replacement connection. Serial-port close failures now still release the USB connection; late reads, writes and probe timeouts are fenced to their original connection.
+- VSP and RS232 now discard retired queued sends, handshake work and late USB-open results. Concurrent VSP faults finish resource retirement before notifying listeners. A physical detach during recovery completion wins over success, and terminal callbacks retain their commit order.
+- AOA keeps the established USB identity through detach cleanup. Retired disconnect tasks and cancelled connection attempts no longer clear a replacement connection or callback.
+- Confirmed physical detach of an established USB VSP, RS232 USB serial, AOA or Sub-Screen link now immediately sets `DISCONNECTED` and reports one `onDisconnected` with code `213`, skipping recovery and attach wait regardless of `autoReconnect`. Evidence is a matching USB detach broadcast or verified absence of the bound device. Ordinary communication errors, including USB read/write/probe failures without detach evidence, retain one silent recovery within the existing 10-second budget. Confirmed detach during recovery ends that attempt promptly. A later explicit `connect()` starts a fresh attempt; simply reattaching USB does not start a new SDK connection.
+- Submitted payment callbacks, request identities and original deadlines are retained; the disconnect path does not replay a payment.
+- Confirmed physical USB detach triggers no permission prompt or privileged authorization. Old cleanup and stale permission replies remain fenced; explicit `connect()` retains normal authorization behavior.
+
+### 🐛 Fixed — LAN connection after failed recovery
+
+- Fixed a same-address `connect()` hanging after Tapro restarts and the established connection recovery expires. Recovery failure now releases the stale reconnect state and delivers the single existing `onDisconnected` outcome with code `213` to queued connection listeners.
+- LAN address discovery no longer starts a separate reconnect during established recovery; callbacks retained from a retired session are ignored. Submitted payment callbacks, request identities and original deadlines are preserved.
+- A subsequent explicit connection attempt starts a fresh session, including normal first-connect error handling if the terminal is still unavailable.
+- Fixed LAN ownership revocation (`TAKEN_OVER` by another client): the displaced session now stops silent recovery, background discovery, and auto-reconnect immediately, fails any unsent transaction with `213`, and delivers a single `onDisconnected(213)` with the `TAKEN_OVER` reason.
+- Fixed reconnecting a disconnected or errored LAN terminal at the same host and port with an updated `ConnectionConfig` being rejected as a conflicting endpoint.
+
+### 🐛 Fixed — Connection callback completion
+
+- Synchronous reconnect completion or cancellation now retains its resulting state, preventing later connection calls from remaining queued after recovery has ended.
+
+- Queued connection callers now receive the terminal disconnect when no reconnect remains.
+  Callers waiting when established-link recovery takes ownership are transferred to that
+  recovery's final outcome instead of remaining pending. Active retries retain their waiters.
+- Disconnect delivery deduplicates shared listener instances and isolates listener exceptions
+  so one failing listener cannot prevent delivery to other observers.
+- Established-link recovery now always delivers its final disconnect once its recovery window
+  elapses, even when the callback thread is busy or blocked. Previously a heavily loaded callback
+  thread could leave recovery without ever reporting the final `onDisconnected(213)`.
+- If a recovery attempt is cancelled for any reason other than your own explicit `disconnect()` /
+  `removeConnectionListener()`, the SDK now still delivers exactly one final `onDisconnected(213)`
+  instead of ending silently. An explicit caller-initiated detach continues to deliver no callback,
+  as before.
+- Back-to-back connection drops are now isolated from one another: a late outcome from an earlier
+  recovery can no longer suppress or duplicate the callback for a newer connection attempt, so each
+  attempt always reports its own single terminal result.
+- A same-configuration `connect()` issued at the exact moment a recovery is concluding now joins
+  that recovery and receives its single terminal result, and the originally connected listener still
+  receives its own terminal callback. Previously, calling `connect()` with the same configuration in
+  this brief window could cancel the concluding recovery and leave the original listener without any
+  `onConnected` / `onDisconnected(213)` at all.
+- New transaction requests continue to be rejected until a concluding recovery has fully finished
+  releasing the previous connection, so a request can no longer be briefly admitted onto a link that
+  is about to be torn down — even if the SDK's internal teardown step raises an error.
+
+### 🔧 Improved — Request validation and build
+
+- `AbortRequest` targets the original transaction through `originalTransactionRequestId`; it no longer needs a new `transactionRequestId`.
+- Transaction request IDs longer than 32 characters are rejected locally (`302`) before transport.
+- Published-API compatibility is covered by tests against a 1.1.0 consumer jar (Kotlin callable references, Java callers, binary and value checks). The library is compiled with `-Xjvm-default=all-compatibility`.
+
+### 🔧 Improved — Paired Tapro 1.0.6 host behavior
+
+The following changes apply when SDK `1.1.1` is paired with **Tapro 1.0.6**.
+
+- **VOID & referenced REFUND error handling**: When a VOID targets a non-existent original transaction, Tapro returns error `C12` with the specific failure reason under the VOID request ID and skips printing a declined receipt. Non-QR VOID and referenced REFUND consistently fall back to the standard online flow and return the failure reason.
+- **Post-sale tip & receipt payload**: Fixed total amount propagation in semi-integrated responses after post-sale tip adjustment. `receiptJson` `clerk` now returns the staff ID only (no longer concatenated with staff name).
+- **A2A, USB, Sub-Screen & Cloud stability**:
+  - Fixed A2A busy (`307`) lockups after abnormal transaction exit or paper-out result-page exit, and fixed A2A cold start failing when the standby screen had not been opened.
+  - Fixed USB VSP re-plug probe lock residue and Sub-Screen player relaunch after warm-up initialization or backgrounding.
+  - Fixed Cloud `signatureConfig` following `useHostConfig`, stopping Cloud `ABORT` retries after an explicit rejection response, and closing Cloud transactions after backing out of manual card entry.
+- **Terminal info, offline & mode switching**: `GET_TERMINAL_INFO` runs in the background without disrupting in-flight transactions and falls back to cached terminal info when offline; online-only requests without network fail fast with `N07`. Switching between standalone and semi-integrated modes checks pending SAF queues atomically and prevents sign-in from overwriting the saved operating mode.
+- **Deprecated action cleanup**: Removed the legacy `BALANCE_QUERY` transaction type in favor of `BALANCE_INQUIRY` (deserialization remains backward-compatible).
+
+---
+
 ## v1.1.0
 
 **Released 2026-10-20**
 
-This release adds a Java-friendly default timeout setter and makes LAN recovery and transaction
+This release adds same-instance fluent field setters and makes LAN recovery and transaction
 timeout behavior more predictable. No new dependency or error code is introduced.
+
+### 💥 Changed — Field setters update the receiver
+
+- All existing public field setters on configurations, requests, and common models now update
+  their receiver and return that same object. Both ignored-return calls and fluent chains work.
+  `ConnectionConfig`, `QueryRequest`, and request Builders already follow this convention.
+- Existing constructor, getter, fluent setter, `copy`, and `componentN` JVM signatures remain.
+  Converted model classes are no longer Kotlin data classes (`KClass.isData` is false); value
+  equality, hash codes, string representations, and shallow `copy()` methods remain available.
+- Use `copy()` explicitly before setters when you need to retain the original values. Do not
+  mutate instances used as hash collection keys; serialize field updates before consumption.
+- SDK initialization captures configuration values, including default staff/device metadata.
+  Later setters do not update an initialized SDK. Submitted payment requests capture mutable
+  payload fields before asynchronous processing. Runtime API signatures are unchanged.
 
 ### 🚀 New — Java-friendly TaplinkConfig timeout setter
 
 - Added `TaplinkConfig.setTimeout(int)` so Java integrations can set the default transaction timeout
-  in seconds without calling the full constructor. Like the other configuration setters, it returns
-  a new `TaplinkConfig`; pass that returned instance to `TaplinkSDK.init()`.
+  in seconds without calling the full constructor. Like the other field setters, it returns
+  the same `TaplinkConfig`; configure it before passing it to `TaplinkSDK.init()`.
 
 ### 🐛 Fixed — GET_TERMINAL_INFO error passthrough
 
@@ -47,6 +232,12 @@ timeout behavior more predictable. No new dependency or error code is introduced
 
 ### 🐛 Fixed — LAN reconnect completion after endpoint changes
 
+- With automatic reconnect enabled, an unsuccessful LAN handshake stays within the recovery
+  attempt instead of reporting an error/disconnect before trying the same terminal's newly
+  discovered port. Successful recovery notifies the original connect caller and observers;
+  exhausted or rejected recovery reports one final error per observer and releases queued callers.
+  Cancelled socket callbacks cannot overwrite a replacement connection. Direct failure reporting
+  with automatic reconnect disabled and the existing transaction fast-recovery path are preserved.
 - LAN service discovery no longer exits silently when a stale `CONNECTING` status remains after a
   direct WebSocket timeout; exhausted discovery now reaches the connection error callback.
 - Address-change reconnects wait briefly for the cancelled connection operation to release its
@@ -78,16 +269,43 @@ timeout behavior more predictable. No new dependency or error code is introduced
 - Semi-integrated card-reading timeout is returned as a terminal `FAILED` transaction result with
   the message `read card timeout`, not as a communication-level callback failure.
 
+### 💥 Changed — SDK-managed one-shot recovery for established connections
+
+- A connection that was already established and then drops abnormally now always gets exactly ONE
+  silent, SDK-internal recovery attempt (same protocol, same terminal) before any final result is
+  reported. This applies to every connection mode (LAN, Cable VSP/RS232/AOA host, local AIDL, and
+  SUB_SCREEN) and happens regardless of `autoReconnect` — including when it is disabled. First-connect
+  (never-established) failures keep their existing behavior.
+- During the attempt the SDK is fully silent to callers: no `onReconnecting`, no `onError`, and no
+  transient `onDisconnected`. The registered `ConnectionListener` is not removed by the SDK.
+- `onError` is now scoped to an explicit `connect()` call only. A fault on an already-established
+  connection is never surfaced via `onError`.
+- Each observer receives exactly one terminal callback: `onConnected` on successful recovery, or a
+  single `onDisconnected` with error code `213` on failure. On failure, in-flight transaction
+  callbacks are cleared once via the existing physical-disconnect cleanup, alongside that single
+  `onDisconnected(213)`; there is no early synthetic `306`.
+- Recovery never resubmits or replays a payment. On success the original `PaymentCallback` and its
+  `traceId`/`transactionRequestId` correlation are retained and the rebuilt receive route is
+  reattached to the same mapping. A request submitted while recovery is in progress is rejected with
+  error code `213` before send (not queued, not replayed); existing requests keep their own timeout.
+- The single attempt is bounded by a 5000 ms budget and validates the original terminal identity;
+  if the terminal identity cannot be reliably confirmed, the attempt ends in disconnect rather than
+  attaching to a different terminal. Recovery is non-interactive: it never triggers a USB permission
+  request, privileged grant, or pairing/authorization UI. Error codes `307`/`308`, the `306`
+  query-first guidance, and all transaction result semantics are unchanged.
+
 ### 🧭 Migration from v1.0.10
 
 - Set `PaymentRequest.requestTimeout` in **milliseconds** (for example, `30_000L` for 30 seconds).
   `TaplinkConfig.timeout` remains in **seconds**; the default is 180 seconds. A positive request
   value takes precedence over the global value.
 - Java callers can set the global timeout without using the full `TaplinkConfig` constructor.
-  `setTimeout(int)` returns a new config, so retain its return value before initialization:
+  `setTimeout(int)` updates its receiver; retaining the return value is optional. Complete
+  configuration before initialization; later changes require explicit reinitialization:
 
   ```java
-  TaplinkConfig config = TaplinkConfig.create(appId, secretKey).setTimeout(180);
+  TaplinkConfig config = TaplinkConfig.create(appId, secretKey);
+  config.setTimeout(180).setLogEnabled(false);
   TaplinkSDK.initSDK(context, config);
   ```
 
@@ -99,7 +317,9 @@ timeout behavior more predictable. No new dependency or error code is introduced
   retry. Treat a card-reading `FAILED` result as a transaction outcome, not `onFailure`.
 
 **Compatibility:** Existing v1.0.10 public request signatures remain available. Review timeout
-values and error handling when upgrading; no source migration is otherwise required.
+values and error handling when upgrading. Callers that relied on setters creating copies must
+use `original.copy().setTimeout(...)` (Kotlin) or explicitly construct an independent object
+before mutation (Java). Kotlin reflection consumers must account for `isData = false`.
 
 ---
 
@@ -909,7 +1129,7 @@ TaplinkSDK.getInstance().execute(paymentRequest, paymentCallback)
 
 ## Artifact Verification
 
-Every release is published to Maven Central. The digests below were verified against the corresponding `.sha256` files published alongside each artifact. Each release ships an AAR and POM (no standalone JAR); the public API is contained in the `classes.jar` embedded in the AAR.
+Every release is published to Maven Central. AAR and POM digests were verified against the corresponding Maven Central `.sha256` files. The `classes.jar` digest was computed from the JAR inside each AAR. Each release ships an AAR and POM (no standalone JAR); the public API is contained in the `classes.jar` embedded in the AAR.
 
 Maven coordinate: `com.sunmi:sunbay-taplink-sdk-android:<version>` · [Browse on Maven Central](https://repo.maven.apache.org/maven2/com/sunmi/sunbay-taplink-sdk-android/)
 
@@ -923,6 +1143,7 @@ Maven coordinate: `com.sunmi:sunbay-taplink-sdk-android:<version>` · [Browse on
 | 1.0.5 | `913096d71a8f94a65a1affc6fd76acd191facc2797d1e6a57717f45c450d7561` | `500a501f6cc2f5ef56bafdf0718dcc4d78c89e1ab94101d3d2bf41dd6d237c5e` | `b4489547baee90e0488c2886c346febe4a58bfda480d8656a654a3d2de35fbeb` |
 | 1.0.6 | `ec1d911666b5348212102b93093caea3a315ce41d98110c01bc2a1db0618efaa` | `8d501b32d4758e44a66d1680b4ab70e00d981f30c33552f6854676e40e749314` | `e18cc148b32af38783ee18cfc0a948af35779f66f6dd47ee5a3d227217a41afb` |
 | 1.0.7 | `19b4a016293ecd67bd52241b264218d1496c07eea946a10a8bcb356380fac8e8` | `af80edd949d07c21fd73b498a1109a94284aed122cfd93f4bfa72b2ee72b0037` | `1b75f5d82f12087c32b1a8e36bc53cb2540ef2f2df1ab7b378fad31223c32c58` |
+| 1.1.1 | `a38968db7dda540679127bfbc91a1f4dde801ae91585bbb761ca509112617c96` | `7e980b650b26fddf6544db5ecf7ce35582ae8596c04ca8a1c114959f032eec26` | `6a4bf62a0de17847fff8d56fb07fb380a092327e540331b0620cf4cfeb4f827a` |
 
 **Method:** version-to-version changes were confirmed by comparing the public API in each release's embedded `classes.jar` and the dependencies declared in each POM, for consecutive coordinates from `1.0.0` through `1.0.7`. Internal build identifiers (e.g. `1.0.7.x`) are not public releases and are intentionally omitted.
 

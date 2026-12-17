@@ -1,0 +1,552 @@
+# TapLink SDK for Android — AI Integration Reference
+
+**SUNBAY TapLink** provides semi-integrated payments for Android POS applications.
+Latest public release: **1.1.1**, released **2026-12-15**.
+Host reference for this guide: **Tapro 1.0.6** (pair SDK 1.1.1 with Tapro 1.0.6 for the new terminal features). Validate the actual terminal build, processor and merchant capabilities during integration.
+
+## Version and evidence
+
+- Maven coordinate: `com.sunmi:sunbay-taplink-sdk-android:1.1.1`; AAR version code **19**.
+- Public SDK tag `v1.1.1`.
+- This file describes released integration APIs up to 1.1.1. For Store-and-Forward (SAF) and migration from 1.1.0, see `API-REFERENCE.md` and `RELEASE-NOTES.md`. Keep an application's selected dependency version until an upgrade is explicitly chosen.
+- The Kotlin files below are self-contained API examples, with an application-owned durable-storage interface. They can be compiled together against the published AAR. Device/payment acceptance is a separate check.
+
+## 1. Add the public dependency
+
+Merge these repositories into the existing `settings.gradle.kts` configuration:
+
+```kotlin
+// settings.gradle.kts
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+        maven("https://jitpack.io")
+    }
+}
+```
+
+```kotlin
+// app/build.gradle.kts
+dependencies {
+    implementation("com.sunmi:sunbay-taplink-sdk-android:1.1.1")
+}
+```
+
+- Minimum Android API **24**. SDK source uses compileSdk **35** and public-module JVM target **11**. Retain a compatible application toolchain.
+- The published POM declares Java-WebSocket **1.5.3** and usb-serial-for-android **3.7.0**. Check the consumer's runtime graph for AndroidX and coroutines: source-baseline versions are `core-ktx:1.16.0`, `appcompat:1.7.1`, `lifecycle-process:2.6.2`, and `kotlinx-coroutines-android:1.7.1`. Reuse compatible app versions and add missing dependencies.
+- Built-in QR scanning also needs CameraX `camera-core`, `camera-camera2`, `camera-lifecycle`, `camera-view` **1.3.4**, and `com.google.zxing:core:3.5.3` in the consumer. SDK 1.1.1 JSON handling needs no additional Jackson/Gson dependency.
+- A manually copied AAR requires the consumer to provide its runtime dependencies. Inspect merged network, camera and USB manifest declarations, consumer R8 rules, and device filtering.
+- Public entry point: `com.sunmi.tapro.taplink.sdk.TaplinkSDK`. Use `TaplinkSDK.getClient()` for transactions. Keep `impl`, `manager`, `protocol`, `persistence`, `util` and communication internals out of consumer imports.
+
+## 2. Initialize and choose the connection
+
+Provision `appId` and `secretKey` locally through the project's approved configuration/storage. For development, inject values from Git-ignored properties or environment variables into the consumer's BuildConfig. BuildConfig values remain extractable from the APK; use approved production provisioning. `merchantId` is optional for local initialization. Keep secrets and full payment/card payloads out of logs and chat; production SDK logging stays disabled (`logEnabled = false`).
+
+Missing credentials allow code preparation and compilation. Show a configuration-required state and disable runtime connection/payment until provisioned. Initialize once from the app's existing Application. Local SDK modes use the Tapro environment and corresponding credentials; there is no SDK `sandbox = true` switch.
+
+`TaplinkSetup.kt`:
+
+```kotlin
+package example.taplink
+
+import android.content.Context
+import com.sunmi.tapro.taplink.sdk.TaplinkSDK
+import com.sunmi.tapro.taplink.sdk.config.ConnectionConfig
+import com.sunmi.tapro.taplink.sdk.config.TaplinkConfig
+import com.sunmi.tapro.taplink.sdk.enums.CableProtocol
+import com.sunmi.tapro.taplink.sdk.enums.CrossDeviceStrategy
+import java.util.UUID
+
+object TaplinkSetup {
+    // Pass locally provisioned values; never log or commit real credentials.
+    fun initialize(context: Context, appId: String, secretKey: String, merchantId: String? = null) {
+        require(appId.isNotBlank() && secretKey.isNotBlank())
+        TaplinkSDK.init(context.applicationContext, TaplinkConfig(
+            appId = appId,
+            secretKey = secretKey,
+            merchantId = merchantId?.takeIf { it.isNotBlank() },
+            timeout = 180, // seconds
+            logEnabled = false
+        ))
+    }
+
+    fun onDevice() = ConnectionConfig.createOnDeviceMode()
+
+    fun lan(host: String, port: Int) = ConnectionConfig.createCrossDeviceMode(
+        strategy = CrossDeviceStrategy.LAN, host = host, port = port
+    )
+
+    // Example caller: cable(CableProtocol.USB_VSP); choose for the actual hardware.
+    fun cable(protocol: CableProtocol) = ConnectionConfig.createCrossDeviceMode(
+        strategy = CrossDeviceStrategy.CABLE, cableProtocol = protocol
+    )
+
+    fun subScreen() = ConnectionConfig.createSubScreenMode()
+
+    fun newSale(orderId: String, amountCents: Long, currency: String) =
+        TaplinkQuickStart.saleRequest(orderId, UUID.randomUUID().toString(), amountCents, currency)
+}
+```
+
+Prefer a fresh `TaplinkConfig` constructor or retain setter return values. Config, request and common-model setters update the receiver and return it, so both `config.setTimeout(30);` and chained calls work.
+
+| Deployment | Configuration |
+|---|---|
+| POS app and Tapro on the same terminal | `TaplinkSetup.onDevice()` |
+| Separate terminal on reachable LAN | `TaplinkSetup.lan(selectedHost, selectedPort)` |
+| Separate terminal over cable | `TaplinkSetup.cable(selectedProtocol)`; `USB_VSP`, `RS232` or `USB_AOA` |
+| Supported USB customer-facing display | `TaplinkSetup.subScreen()`; VSP and screen-player readiness required |
+
+SDK 1.1.1 requires explicit LAN/CABLE and Cable protocol selection. `CrossDeviceStrategy.AUTO`, `CableProtocol.AUTO` and SDK Cloud connection enums are absent. Cloud payments use the corresponding backend integration. Legacy `createAppMode()`, `createLanMode(...)` and `createCableMode(protocol)` remain deprecated compatibility APIs. `createDefault()` or retry-policy factories alone leave the mode unspecified.
+
+For LAN, use the advertised/configured port rather than a guessed default. `discoverLanServices(DiscoveryListener)` and `scanLanQrCode(DiscoveryListener)` return endpoints; let the operator select the intended terminal before connecting. `autoDiscoverAndConnect(ConnectionListener)` and `scanAndConnect(ConnectionListener)` also connect. QR errors include `E504` cancellation, `E505` camera permission denied and `E506` no usable camera.
+
+`autoReconnect` defaults to false. If the deployment needs it, configure the selected connection with `.setAutoReconnect(true).setRetryPolicy(maxRetries = 3, delayMs = 3000L)`. Reconnection restores transport; reconcile pending transactions before another payment. SDK 1.1.1 has one current connection and no terminal reservation, connected-POS ownership query or per-terminal connection pool.
+
+USB access uses Android device/accessory permission (`UsbManager`); allow the system prompt and check host/accessory role, data cable, protocol and Tapro service settings. The SDK performs USB permission checks. A standard runtime permission named `android.permission.USB_HOST` does not exist. Verify unattended behavior on the intended device/firmware.
+
+Sub-Screen completes connection after VSP and screen-player readiness; `351` reports screen-opening failure. For an optional display in another supported mode, explicitly call `openUsbScreenPlayer(callback)` after connection. `autoOpenUsbScreenPlayer` is retained but ignored for normal modes.
+
+## 3. Send one SALE and retain recovery state
+
+Use one payment-session owner for the SDK singleton and serialize monetary submissions through it. Keep checkout blocked while its current attempt is unresolved. After connecting, call `getTerminalInfo(TerminalInfoCallback)` and verify `info.terminal.sn` and `info.merchantId` against the intended terminal/merchant. Connection callback identity fields may be placeholders before INIT. Record the accepted identity and endpoint with every attempt; after reconnect, compare with that original record before query. Missing/mismatched identity keeps the order pending. Connection and metadata reads are followed by separate transaction permission checks.
+
+Implement `PaymentJournal` with the app's durable order repository. `reserve()` must atomically reject duplicate/unresolved submissions and persist order, request ID, amount/currency and selected terminal before sending. Persistence failure prevents transmission. Record final results idempotently; keep processing, unknown and technical-error attempts pending. Use the app's IO executor for journal work, including queued writes during lifecycle shutdown.
+
+`TaplinkQuickStart.kt`:
+
+```kotlin
+package example.taplink
+
+import android.os.Handler
+import android.os.Looper
+import com.sunmi.tapro.taplink.sdk.TaplinkSDK
+import com.sunmi.tapro.taplink.sdk.callback.ConnectionListener
+import com.sunmi.tapro.taplink.sdk.callback.PaymentCallback
+import com.sunmi.tapro.taplink.sdk.config.ConnectionConfig
+import com.sunmi.tapro.taplink.sdk.error.ConnectionError
+import com.sunmi.tapro.taplink.sdk.error.PaymentError
+import com.sunmi.tapro.taplink.sdk.model.common.AmountInfo
+import com.sunmi.tapro.taplink.sdk.model.common.PaymentCategory
+import com.sunmi.tapro.taplink.sdk.model.common.PaymentEvent
+import com.sunmi.tapro.taplink.sdk.model.common.PaymentMethodInfo
+import com.sunmi.tapro.taplink.sdk.model.request.QueryRequest
+import com.sunmi.tapro.taplink.sdk.model.request.transaction.SaleRequest
+import com.sunmi.tapro.taplink.sdk.model.response.PaymentResult
+import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Implement with the consumer's durable order repository, not an in-memory map.
+ * Methods run on the consumer's IO/callback executor and must be thread-safe.
+ */
+interface PaymentJournal {
+    /**
+     * Atomically reserve this order and persist request ID, amount, currency and the
+     * app's selected terminal/endpoint before sending. Return false when the order
+     * already has an active/unresolved attempt. A persistence failure must throw,
+     * preventing transmission. The caller invokes sale() on its IO dispatcher.
+     */
+    fun reserve(request: SaleRequest): Boolean
+
+    /**
+     * Persist the result against the captured original request ID. Only confirmed
+     * final outcomes resolve an attempt; PROCESSING/unknown stay pending. Apply
+     * order updates idempotently so a later query cannot settle the order twice.
+     */
+    fun recordResult(requestId: String, result: PaymentResult)
+
+    /** Persist the technical error; retain the attempt for reconciliation. */
+    fun recordError(requestId: String, error: PaymentError)
+}
+
+/**
+ * One instance owned by the app's payment session, after TaplinkSDK.init().
+ * The consumer owns durable storage, authentication setup and query scheduling.
+ * This adapter never retries a monetary operation automatically.
+ */
+class TaplinkQuickStart(
+    private val journal: PaymentJournal,
+    // Supply an app-owned background executor, kept alive while journal writes are pending.
+    private val callbackExecutor: Executor,
+    private val onUpdate: (Update) -> Unit
+) : AutoCloseable {
+    sealed class Update {
+        object Connected : Update()
+        data class Disconnected(val reason: String) : Update()
+        data class ConnectionFailed(val error: ConnectionError) : Update()
+        data class Progress(val requestId: String, val event: PaymentEvent) : Update()
+        data class Approved(val requestId: String, val result: PaymentResult) : Update()
+        data class Declined(val requestId: String, val result: PaymentResult) : Update()
+        data class Unresolved(
+            val requestId: String,
+            val result: PaymentResult? = null,
+            val error: PaymentError? = null
+        ) : Update()
+        data class TechnicalFailure(val requestId: String, val error: PaymentError) : Update()
+        data class SubmissionBlocked(val requestId: String) : Update()
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private val closed = AtomicBoolean(false)
+
+    private fun emit(update: Update) {
+        main.post { if (!closed.get()) onUpdate(update) }
+    }
+
+    fun connect(config: ConnectionConfig) {
+        check(!closed.get()) { "Payment session is closed" }
+        check(TaplinkSDK.isInitialized()) { "Configure credentials and initialize SDK first" }
+        TaplinkSDK.connect(config, object : ConnectionListener {
+            override fun onConnected(deviceId: String, taproVersion: String) {
+                // These values may be placeholders before INIT; do not use them as proof of identity.
+                emit(Update.Connected)
+            }
+            override fun onDisconnected(reason: String) {
+                // Pending records stay durable; the consumer schedules recovery after reconnect.
+                emit(Update.Disconnected(reason))
+            }
+            override fun onError(error: ConnectionError) {
+                emit(Update.ConnectionFailed(error))
+            }
+        })
+    }
+
+    /**
+     * Call after the app verifies the selected terminal identity via getTerminalInfo().
+     * Use the consumer's IO dispatcher because reserve() writes durable storage.
+     */
+    fun sale(request: SaleRequest) {
+        check(!closed.get()) { "Payment session is closed" }
+        check(TaplinkSDK.isConnected()) { "Connect before sending payment" }
+        if (!journal.reserve(request)) {
+            emit(Update.SubmissionBlocked(request.transactionRequestId))
+            return
+        }
+        // Once reserved, exceptions/disconnects leave the attempt available for query.
+        TaplinkSDK.getClient().sale(request, callback(request.transactionRequestId))
+    }
+
+    /**
+     * One query of an existing attempt, after the app compares getTerminalInfo() with
+     * the original attempt's saved terminal identity. The consumer bounds retries.
+     */
+    fun query(originalRequestId: String) {
+        require(originalRequestId.isNotBlank())
+        check(!closed.get()) { "Payment session is closed" }
+        check(TaplinkSDK.isConnected()) { "Reconnect to the original terminal before query" }
+        TaplinkSDK.getClient().query(
+            QueryRequest.byTransactionRequestId(originalRequestId),
+            callback(originalRequestId, isQuery = true)
+        )
+    }
+
+    private fun callback(originalRequestId: String, isQuery: Boolean = false) = object : PaymentCallback {
+        override fun onSuccess(result: PaymentResult) {
+            callbackExecutor.execute {
+                journal.recordResult(originalRequestId, result)
+                val update = when {
+                    result.isSuccess() -> Update.Approved(originalRequestId, result)
+                    result.isFailed() -> Update.Declined(originalRequestId, result)
+                    result.isProcessing() -> Update.Unresolved(originalRequestId, result = result)
+                    else -> Update.Unresolved(originalRequestId, result = result)
+                }
+                emit(update)
+            }
+        }
+        override fun onFailure(error: PaymentError) {
+            callbackExecutor.execute {
+                journal.recordError(originalRequestId, error)
+                emit(
+                    if (isQuery || error.code in setOf("213", "304", "306", "308", "312")) {
+                        Update.Unresolved(originalRequestId, error = error)
+                    } else {
+                        // Still pending in the journal. Triage the cause; do not unlock checkout here.
+                        Update.TechnicalFailure(originalRequestId, error)
+                    }
+                )
+            }
+            // The captured original ID remains usable even when error.transactionRequestId is null.
+        }
+        override fun onProgress(event: PaymentEvent) {
+            emit(Update.Progress(originalRequestId, event))
+        }
+    }
+
+    override fun close() {
+        if (closed.compareAndSet(false, true)) {
+            TaplinkSDK.disconnect()
+            TaplinkSDK.removeConnectionListener()
+        }
+    }
+
+    companion object {
+        fun saleRequest(
+            orderId: String,
+            requestId: String,
+            amountCents: Long,
+            currency: String
+        ): SaleRequest = SaleRequest.builder()
+            .setReferenceOrderId(orderId)
+            .setTransactionRequestId(requestId)
+            .setAmount(AmountInfo.of(amountCents, currency))
+            .setPaymentMethod(PaymentMethodInfo(PaymentCategory.CARD))
+            .setDescription("Card purchase")
+            .build()
+    }
+}
+```
+
+Wire the adapter into the existing app:
+
+1. Construct one `TaplinkQuickStart(journal, paymentIoExecutor, onUpdate)` after initialization. Its UI updates run on the main thread.
+2. Call `connect(selectedConfig)` and complete terminal identity verification. Enable checkout after the required local readiness checks.
+3. On an explicit checkout action, call `TaplinkSetup.newSale(orderId, 1000L, "USD")`, then `sale(request)` on the app's IO dispatcher. This sends **$10.00** with a fresh UUID. Use a real business `referenceOrderId` of **6–32 characters**.
+4. On unresolved results or recovery, obtain the original request ID from durable storage, restore/verify the original terminal, and call `query(originalRequestId)`. Query retrieves the original attempt; it creates no new payment.
+5. At the owner's lifecycle endpoint (`onDestroy()` or equivalent), call `close()` to perform `disconnect()` and `removeConnectionListener()`. Cancel polling/UI jobs while keeping pending records and required journal writes.
+
+The app owns bounded query scheduling, storage-error handling and settlement/UI mapping. The adapter leaves technical failures pending; receiving an error is not a signal to unlock and resubmit the order. If a synchronous SDK call throws after reservation, preserve the attempt and determine delivery/outcome before another submission.
+
+## 4. Transaction recipes
+
+Generate `UUID.randomUUID().toString()` for each **new** monetary operation and durably persist it before calling the corresponding client method. Supply real original IDs from the order record. Query and abort address an existing attempt. The recipes below only construct requests.
+
+| Client method | Request / reference |
+|---|---|
+| `sale()` | `SaleRequest`; new request ID and business order ID |
+| `refund()` | Referenced refund: original transaction ID; non-referenced refund: new business order ID/card interaction |
+| `void()` | `VoidRequest`; original transaction ID; check settlement/processor eligibility |
+| `auth()` | `AuthRequest` + `AuthAmountInfo` |
+| `postAuth()` | `PostAuthRequest` + `AmountInfo`; original auth transaction ID |
+| `incrementalAuth()` | `IncrementalAuthRequest` + **AuthAmountInfo**; original auth transaction ID |
+| `forcedAuth()` | `ForcedAuthRequest` + `AuthAmountInfo`; only in a supported provisioned flow |
+| `tipAdjust()` | `TipAdjustRequest`; original transaction ID and new tip amount |
+| `abort()` | `AbortRequest`; original **request** ID, before gateway authorization |
+| `batchClose()` | `BatchCloseRequest` from `model.request.transaction.settlement` |
+| `query()` | `QueryRequest.byTransactionRequestId(originalId)` or `byTransactionId(originalTransactionId)` |
+
+`TransactionRecipes.kt`:
+
+```kotlin
+package example.taplink
+
+import com.sunmi.tapro.taplink.sdk.enums.PrintReceipt
+import com.sunmi.tapro.taplink.sdk.model.common.AmountInfo
+import com.sunmi.tapro.taplink.sdk.model.request.transaction.AbortRequest
+import com.sunmi.tapro.taplink.sdk.model.request.transaction.AuthAmountInfo
+import com.sunmi.tapro.taplink.sdk.model.request.transaction.AuthRequest
+import com.sunmi.tapro.taplink.sdk.model.request.transaction.ForcedAuthRequest
+import com.sunmi.tapro.taplink.sdk.model.request.transaction.IncrementalAuthRequest
+import com.sunmi.tapro.taplink.sdk.model.request.transaction.PostAuthRequest
+import com.sunmi.tapro.taplink.sdk.model.request.transaction.RefundRequest
+import com.sunmi.tapro.taplink.sdk.model.request.transaction.TipAdjustRequest
+import com.sunmi.tapro.taplink.sdk.model.request.transaction.VoidRequest
+import com.sunmi.tapro.taplink.sdk.model.request.transaction.settlement.BatchCloseRequest
+import java.math.BigDecimal
+
+/** Request construction only. Persist each new operation before calling TaplinkClient. */
+object TransactionRecipes {
+    fun referencedRefund(newId: String, originalTxnId: String, cents: Long): RefundRequest =
+        RefundRequest.referencedBuilder()
+            .setTransactionRequestId(newId)
+            .setOriginalTransactionId(originalTxnId)
+            .setAmount(AmountInfo.of(cents, "USD"))
+            .build()
+
+    fun nonReferencedRefund(newId: String, orderId: String, cents: Long): RefundRequest =
+        RefundRequest.nonReferencedBuilder()
+            .setTransactionRequestId(newId)
+            .setReferenceOrderId(orderId)
+            .setAmount(AmountInfo.of(cents, "USD"))
+            .build()
+
+    fun voidRequest(newId: String, originalTxnId: String): VoidRequest =
+        VoidRequest.builder()
+            .setTransactionRequestId(newId)
+            .setOriginalTransactionId(originalTxnId)
+            .build()
+
+    fun auth(newId: String, orderId: String, cents: Long): AuthRequest =
+        AuthRequest.builder()
+            .setTransactionRequestId(newId)
+            .setReferenceOrderId(orderId)
+            .setAmount(AuthAmountInfo(BigDecimal.valueOf(cents), "USD"))
+            .build()
+
+    fun postAuth(newId: String, originalAuthId: String, cents: Long): PostAuthRequest =
+        PostAuthRequest.builder()
+            .setTransactionRequestId(newId)
+            .setOriginalTransactionId(originalAuthId)
+            .setAmount(AmountInfo.of(cents, "USD"))
+            .build()
+
+    fun incrementalAuth(newId: String, originalAuthId: String, cents: Long): IncrementalAuthRequest =
+        IncrementalAuthRequest.builder()
+            .setTransactionRequestId(newId)
+            .setOriginalTransactionId(originalAuthId)
+            .setAmount(AuthAmountInfo(BigDecimal.valueOf(cents), "USD"))
+            .build()
+
+    fun forcedAuth(newId: String, orderId: String, cents: Long): ForcedAuthRequest =
+        ForcedAuthRequest.builder()
+            .setTransactionRequestId(newId)
+            .setReferenceOrderId(orderId)
+            .setAmount(AuthAmountInfo(BigDecimal.valueOf(cents), "USD"))
+            .build()
+
+    fun tipAdjust(newId: String, originalTxnId: String, tipCents: Long): TipAdjustRequest =
+        TipAdjustRequest.builder()
+            .setTransactionRequestId(newId)
+            .setOriginalTransactionId(originalTxnId)
+            .setTipAmount(BigDecimal.valueOf(tipCents))
+            .build()
+
+    fun batchClose(newId: String): BatchCloseRequest =
+        BatchCloseRequest.builder()
+            .setTransactionRequestId(newId)
+            .setPrintReceipt(PrintReceipt.NONE)
+            .build()
+
+    // Abort targets the existing request; this builder has no setTransactionRequestId().
+    fun abort(originalRequestId: String): AbortRequest =
+        AbortRequest.builder()
+            .setOriginalTransactionRequestId(originalRequestId)
+            .build()
+}
+```
+
+Refund builders have different surfaces: the referenced builder has no `setPaymentMethod()`. `AbortRequest` has `setOriginalTransactionRequestId()` and no new-request-ID setter. Use callback handling equivalent to the SALE/query adapter for all operations; associate each result with its captured operation ID. An abort acknowledgement still requires resolving the original payment before another charge. Authorized transactions follow the applicable void/refund flow.
+
+API availability and Host/processor enablement are checked separately. In particular, Tapro 1.0.6 forwards the per-Sale `tipConfig.allowTipAdjustment` value to the processor request, but whether after-sale tipping is accepted still depends on the processor and merchant configuration; validate it with the deployed service instead of inferring it from the SDK builder.
+
+## 5. Amount, tip and signature options
+
+All amounts use integer **smallest currency units**: `$10.00 USD = AmountInfo.of(1000L, "USD") = BigDecimal("1000")` cents. Avoid floating-point dollar conversion. Keep `orderAmount` as the base amount; `tipAmount` is separate. `taxAmount`, `surchargeAmount`, `cashbackAmount` and `serviceFee` are optional amounts subject to deployment/processor support. The reviewed Host removes surcharge for debit-card payments.
+
+Choose either `amount.tipAmount` or request-level `tipConfig`; setting both fails validation. `TipConfig` belongs on Sale/Auth/PostAuth requests. Its fields are:
+
+| Field | Default / use |
+|---|---|
+| `useHostConfig` | false; true uses the terminal configuration as a whole |
+| `onScreenTip` | false; true requests on-screen tip collection |
+| `tipMode` | `ON_SALE`; `AFTER_SALE` requires a supported after-sale adjustment flow |
+| `tipWithTax` | false; controls tax inclusion in the percentage base |
+| `suggestions` | null; `TipSuggestions(feeMode, values, names)`; RATE uses integer percentages, AMOUNT uses smallest currency units; optional names align with values |
+
+`SignatureConfig` applies to Sale/Auth/non-referenced Refund. Factories: `useHostConfig()`, `onScreen()`, `onScreenAbove(threshold)`, `onReceipt()`, `onReceiptAbove(threshold)`, `none()`. Thresholds are integer smallest units and apply **strictly above** the amount: 5000 means $50.01 and above for USD.
+
+`TaplinkPaymentOptions.kt`:
+
+```kotlin
+package example.taplink
+
+import com.sunmi.tapro.taplink.sdk.enums.FeeMode
+import com.sunmi.tapro.taplink.sdk.enums.TipMode
+import com.sunmi.tapro.taplink.sdk.model.common.AmountInfo
+import com.sunmi.tapro.taplink.sdk.model.common.SignatureConfig
+import com.sunmi.tapro.taplink.sdk.model.common.TipConfig
+import com.sunmi.tapro.taplink.sdk.model.common.TipSuggestions
+import com.sunmi.tapro.taplink.sdk.model.request.transaction.SaleRequest
+import java.math.BigDecimal
+import java.util.UUID
+
+object TaplinkPaymentOptions {
+    fun saleWithTerminalTip(orderId: String): SaleRequest = SaleRequest.builder()
+        .setReferenceOrderId(orderId)
+        .setTransactionRequestId(UUID.randomUUID().toString())
+        .setAmount(AmountInfo.of(1000L, "USD")) // $10.00 base; tip is collected separately
+        .setTipConfig(TipConfig(
+            useHostConfig = false,
+            onScreenTip = true,
+            tipMode = TipMode.ON_SALE,
+            tipWithTax = false,
+            suggestions = TipSuggestions(FeeMode.RATE, listOf(15, 18, 20))
+        ))
+        .setSignatureConfig(SignatureConfig.onScreenAbove(BigDecimal("5000")))
+        .setRequestTimeout(30_000L) // milliseconds; global TaplinkConfig.timeout uses seconds
+        .build()
+}
+```
+
+## 6. Result interpretation, timeout and recovery
+
+`onProgress(event)` reports intermediate progress. `onSuccess(result)` delivers approved, declined and processing results; always branch on the helpers below. `onFailure(error)` carries communication/system errors. Treat any unrecognized result as unresolved. `PaymentCallbackAdapter` supplies empty defaults; implement success/failure handling explicitly. Java callers can use `TaplinkConfig.create(appId, secretKey)`, `TaplinkSDK.initSDK(context, config)` and the callback adapters in `com.sunmi.tapro.taplink.sdk.callback`.
+
+| Result member | Meaning |
+|---|---|
+| `isSuccess()` | `code == "100" && transactionStatus == "SUCCESS"` |
+| `isProcessing()` | `transactionStatus == "PROCESSING"` |
+| `isFailed()` | `transactionStatus == "FAILED"`; cancelled/aborted transactions use FAILED |
+| `transactionRequestId` | Nullable echoed request identity; keep the original ID in a closure and durable storage |
+| `transactionId` | Nullable platform identity for follow-up operations |
+| `referenceOrderId`, `amount` | Business reference and returned amount breakdown |
+| `cardInfo`, `authCode`, `rrn`, `stan`, `receiptJson` | Returned transaction/receipt data; avoid full-payload logging |
+| `code`, `message`, `traceId` | Result details for sanitized diagnostics |
+
+Only `isSuccess()` allows approved settlement. Keep processing and unknown states pending. Apply final outcomes idempotently so later queries/late callbacks cannot settle an order twice. `PaymentError.canRetryWithSameId` is an identity hint; payment replay requires resolving the original outcome and a business decision.
+
+| Setting | Unit / behavior in 1.1.1 |
+|---|---|
+| `TaplinkConfig.timeout` | **Seconds**, default 180 |
+| Request `.setRequestTimeout(30_000L)` | **Milliseconds**; positive values override the global timeout |
+| Missing/non-positive request timeout | Falls back to global seconds converted to milliseconds |
+| `ConnectionConfig.connectionTimeout` | Seconds; transport connection timeout |
+| On-Device/App-to-App | No callback timer-generated 306; an app UI deadline leaves payment unresolved |
+| LAN/Cable callback timeout | Reports 306; query original outcome |
+
+Tapro 1.0.6 may close cancellable LAN/Cable flows at the request deadline; a flow past its cancellation point can still finish after the callback expires. Card-reading timeout arrives as a terminal FAILED result with `read card timeout`, separately from technical 306.
+
+### Recover the original transaction
+
+1. For processing/unknown, 306, 308, disconnect or a lost response after submission, keep the original order/UUID/terminal association pending.
+2. Reconnect when needed and verify original terminal identity. Issue `query()` using the original request ID with one in-flight query per attempt. Provide loading state in the POS UI; query does not open a Tapro payment screen.
+3. Inspect all result predicates plus an unknown fallback. A query error or missing result keeps the attempt unresolved.
+4. Bound polling with the app's approved delay, deadline/attempt limit and lifecycle cancellation. For example, three attempts five seconds apart is an **application policy**, not an SDK guarantee.
+5. At the limit, stop automatic polling, preserve the pending record and offer an operator/support route. Resume on explicit action or the app's established recovery schedule. Polling exhaustion does not establish payment failure.
+6. Once the original outcome and business decision permit a new operation, use a new UUID. A later authorized attempt after 306/307/308 uses a fresh ID. Never replay SALE from `onConnected` or a generic error retry loop.
+
+### Error triage
+
+Inspect whether the message arrived as `PaymentResult` or `PaymentError`, and retain the actual code/message/trace ID with the original operation ID.
+
+| Code / symptom | Action |
+|---|---|
+| 201 | Initialize SDK with locally provisioned credentials |
+| 231 / 232 | Verify Tapro installation and local reachability |
+| 241 / 242 | Check LAN host/port, discovery, terminal service and network isolation |
+| 251–255 | Check USB permission, hardware roles, selected protocol and service readiness |
+| 301 / 302 | Validate required fields, formats and integer amount units |
+| 303 | Inspect unsupported-action/app-permission details; verify app credentials, mode/action permissions and onboarding. The Host also uses 303 for unsupported QR void |
+| 304 | Inspect send/delivery certainty; query the original operation when outcome is uncertain |
+| 305 | Serialize operations and reconcile the active transaction |
+| 306 | Response timeout: query the original operation first |
+| 307 | Rejected/busy/initialization condition: inspect reason and resolve any earlier unknown payment before a permitted new attempt |
+| 308 | Transaction processing: wait/query the original operation first |
+| 309 | Transaction terminated: inspect final context instead of automatic replay |
+| 312 / query failure | Keep the original attempt pending and use bounded recovery |
+| 351 | Sub-Screen opening failed; inspect supported build, hardware and VSP settings |
+| Terminal-info failure | Preserve actual Host code/message; 1.1.1 does not normalize unsupported responses to 352 |
+| `NoClassDefFoundError` | Inspect runtime dependencies, including AndroidX/coroutines and optional QR libraries |
+
+## 7. Integration acceptance
+
+- Compile against the actual selected AAR; verify runtime dependencies, manifest merging and a minified build.
+- Provision credentials locally and keep production SDK logging disabled (`logEnabled = false`). Verify merchant/terminal identity and action permissions.
+- Exercise approved, declined, processing/unknown, missing callback ID, 306/308, disconnect/reconnect and failed query outcomes.
+- Verify duplicate-tap exclusion, durable request/terminal association, process recreation and idempotent order settlement.
+- Keep pending records after polling deadlines. Confirm no automatic monetary replay occurs.
+- Verify cleanup with `disconnect()` and `removeConnectionListener()`, main-thread UI updates and owner-cancelled polling.
+- Test selected USB/LAN/Sub-Screen deployment and requested transaction capabilities on the intended Tapro build. Record compilation separately from device/backend/payment results.
+
+## Documentation and maintenance
+
+This repository-local `llms.txt` is an integration reference. Use its declared version and actual artifact/source to interpret examples. Website `llms-md.txt` indexes are separate resources; use their actual links when available and fall back to official page navigation if unavailable. Chinese questions should use Chinese official documentation where available. Sandbox payment testing uses the public documentation site by default; use a development documentation site only when explicitly requested.
+
+- [Chinese Android SDK guide](https://docs.sunbay.us/zh/sdk/client-side/android)
+- [English Android SDK guide](https://docs.sunbay.us/en/sdk/client-side/android)
+- [Pinned public SDK source](https://github.com/sunbay-developer/taplink-sdk-android/tree/762abc2fa0355c46e33636fdf10a339d2e22c103)
+- [Release notes for the pinned version](https://github.com/sunbay-developer/taplink-sdk-android/blob/762abc2fa0355c46e33636fdf10a339d2e22c103/RELEASE-NOTES.md)
+- [Maven metadata](https://repo.maven.apache.org/maven2/com/sunmi/sunbay-taplink-sdk-android/maven-metadata.xml)
+
+For another version, verify the released artifact, public signatures, release notes and corresponding Host behavior before updating this file. Keep version headers, dependencies, examples and error guidance aligned. Related skill: **taplink-integration** (distribution **sunbay-taplink-integration-skill**). It can guide the same workflow without requiring access to private SDK/Host repositories.

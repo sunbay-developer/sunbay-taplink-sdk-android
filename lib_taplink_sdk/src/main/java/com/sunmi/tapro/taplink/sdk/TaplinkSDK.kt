@@ -406,6 +406,18 @@ class TaplinkSDK private constructor() : TaplinkApi {
             getInstance().getTerminalInfo(callback)
         }
 
+        @JvmStatic
+        @JvmName("openSDKUsbScreenPlayer")
+        internal fun openUsbScreenPlayer(terminalSn: String, callback: PaymentCallback) {
+            getInstance().openUsbScreenPlayer(terminalSn, callback)
+        }
+
+        @JvmStatic
+        @JvmName("getSDKTerminalInfo")
+        internal fun getTerminalInfo(terminalSn: String, callback: TerminalInfoCallback) {
+            getInstance().getTerminalInfo(terminalSn, callback)
+        }
+
 
 
 
@@ -549,4 +561,21 @@ class TaplinkSDK private constructor() : TaplinkApi {
     override fun query(request: QueryRequest, callback: PaymentCallback) {
         apiImpl.query(request, callback)
     }
+
+    internal fun getConnectedTerminals(listener: com.sunmi.tapro.taplink.sdk.callback.ConnectedTerminalsListener) = apiImpl.getConnectedTerminals(listener)
+    internal fun getConnectionStatus(terminalSn: String): ConnectionStatus = apiImpl.getConnectionStatus(terminalSn)
+    internal fun isConnected(terminalSn: String): Boolean = apiImpl.isConnected(terminalSn)
+    internal fun getConnectedDeviceId(terminalSn: String): String? = apiImpl.getConnectedDeviceId(terminalSn)
+    internal fun getConnectionMode(terminalSn: String): String? = apiImpl.getConnectionMode(terminalSn)
+    internal fun getTaproVersion(terminalSn: String): String? = apiImpl.getTaproVersion(terminalSn)
+    internal fun getConnectionConfig(terminalSn: String): ConnectionConfig? = apiImpl.getConnectionConfig(terminalSn)
+    internal fun disconnect(terminalSn: String) = apiImpl.disconnect(terminalSn)
+    internal fun clearDeviceCache(terminalSn: String) = apiImpl.clearDeviceCache(terminalSn)
+    internal fun addTerminalConnectionListener(listener: com.sunmi.tapro.taplink.sdk.callback.TerminalConnectionListener) = apiImpl.addTerminalConnectionListener(listener)
+    internal fun removeTerminalConnectionListener(listener: com.sunmi.tapro.taplink.sdk.callback.TerminalConnectionListener) = apiImpl.removeTerminalConnectionListener(listener)
+    internal fun cancelTransaction(terminalSn: String, transactionRequestId: String?, callback: PaymentCallback) = apiImpl.cancelTransaction(terminalSn, transactionRequestId, callback)
+    internal fun switchToManualEntry(terminalSn: String, transactionRequestId: String?, callback: PaymentCallback) = apiImpl.switchToManualEntry(terminalSn, transactionRequestId, callback)
+    internal fun queryTransactionStatus(terminalSn: String, transactionRequestId: String, callback: PaymentCallback) = apiImpl.queryTransactionStatus(terminalSn, transactionRequestId, callback)
+    internal fun openUsbScreenPlayer(terminalSn: String, callback: PaymentCallback) = apiImpl.openUsbScreenPlayer(terminalSn, callback)
+    internal fun getTerminalInfo(terminalSn: String, callback: TerminalInfoCallback) = apiImpl.getTerminalInfo(terminalSn, callback)
 }

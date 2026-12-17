@@ -2,6 +2,7 @@ package com.sunmi.tapro.taplink.sdk
 
 import com.sunmi.tapro.taplink.sdk.callback.PaymentCallback
 import com.sunmi.tapro.taplink.sdk.callback.TerminalInfoCallback
+import com.sunmi.tapro.taplink.sdk.callback.*
 import com.sunmi.tapro.taplink.sdk.adapter.PaymentRequestAdapter
 import com.sunmi.tapro.taplink.sdk.enums.TransactionAction
 import com.sunmi.tapro.taplink.sdk.impl.TaplinkApiImpl
@@ -10,6 +11,7 @@ import com.sunmi.tapro.taplink.sdk.model.request.PaymentRequest
 import com.sunmi.tapro.taplink.sdk.model.request.QueryRequest
 import com.sunmi.tapro.taplink.sdk.model.request.transaction.*
 import com.sunmi.tapro.taplink.sdk.model.request.transaction.settlement.BatchCloseRequest
+import com.sunmi.tapro.taplink.sdk.model.request.saf.*
 import java.math.BigDecimal
 
 /**
@@ -199,4 +201,58 @@ class TaplinkClient internal constructor(
     fun getTerminalInfo(callback: TerminalInfoCallback) {
         apiImpl.getTerminalInfo(callback)
     }
+
+    /** Queries the verified terminal selected by its serial number. */
+    internal fun getTerminalInfo(terminalSn: String, callback: TerminalInfoCallback) {
+        apiImpl.getTerminalInfo(terminalSn, callback)
+    }
+
+    internal fun getOfflineMode(terminalSn: String, callback: OfflineModeCallback) =
+        apiImpl.getOfflineMode(terminalSn, callback)
+
+    fun getOfflineMode(callback: OfflineModeCallback) = apiImpl.getOfflineMode(callback)
+
+    fun setOfflineMode(request: SetOfflineModeRequest, callback: OfflineModeCallback) =
+        apiImpl.setOfflineMode(request, callback)
+
+    internal fun getSafConfig(terminalSn: String, callback: SafConfigCallback) =
+        apiImpl.getSafConfig(terminalSn, callback)
+
+    fun getSafConfig(callback: SafConfigCallback) = apiImpl.getSafConfig(callback)
+
+    fun saveSafConfig(request: SaveSafConfigRequest, callback: SafConfigCallback) =
+        apiImpl.saveSafConfig(request, callback)
+
+    internal fun getSafUploadMode(terminalSn: String, callback: SafUploadModeCallback) =
+        apiImpl.getSafUploadMode(terminalSn, callback)
+
+    fun getSafUploadMode(callback: SafUploadModeCallback) = apiImpl.getSafUploadMode(callback)
+
+    fun setSafUploadMode(request: SetSafUploadModeRequest, callback: SafUploadModeCallback) =
+        apiImpl.setSafUploadMode(request, callback)
+
+    fun listSafPending(request: SafPageRequest, callback: SafPendingCallback) =
+        apiImpl.listSafPending(request, callback)
+
+    fun listSafTransactions(request: SafTransactionsQuery, callback: SafTransactionsCallback) =
+        apiImpl.listSafTransactions(request, callback)
+
+    fun uploadSafTransaction(request: UploadSafTransactionRequest, callback: SafUploadCallback) =
+        apiImpl.uploadSafTransaction(request, callback)
+
+    fun startSafUploadAll(request: SafUploadAllRequest, callback: SafUploadTaskCallback) =
+        apiImpl.startSafUploadAll(request, callback)
+
+    fun getSafUploadTask(request: SafUploadTaskQuery, callback: SafUploadTaskCallback) =
+        apiImpl.getSafUploadTask(request, callback)
+
+    fun registerSafResultCallback(callback: SafResultCallback) =
+        apiImpl.registerSafResultCallback(callback)
+
+    internal fun registerSafResultCallback(terminalSn: String, callback: SafResultCallback) =
+        apiImpl.registerSafResultCallback(terminalSn, callback)
+
+    fun removeSafResultCallback() = apiImpl.removeSafResultCallback()
+
+    internal fun removeSafResultCallback(terminalSn: String) = apiImpl.removeSafResultCallback(terminalSn)
 }

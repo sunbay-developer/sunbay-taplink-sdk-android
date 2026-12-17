@@ -12,6 +12,7 @@ import com.sunmi.tapro.taplink.sdk.model.response.PaymentResult
 import com.sunmi.tapro.taplink.sdk.callback.TerminalInfoCallback
 import com.sunmi.tapro.taplink.sdk.model.response.TerminalInfo
 import com.sunmi.tapro.taplink.communication.util.LogUtil
+import com.sunmi.tapro.taplink.sdk.util.SdkLogFormat
 import com.sunmi.tapro.taplink.sdk.util.TaplinkJsonBridge
 
 /**
@@ -55,8 +56,10 @@ class ResponseProcessor {
             val traceId = TaplinkJsonBridge.stringOrNull(node, "traceId")
             val eventCode = TaplinkJsonBridge.stringOrNull(node, "eventCode")?.uppercase()
 
+            // SPEC-SDK-LOG-PULL-001 R14/R20：每个响应帧遮蔽后以 INFO 留存（含进度帧，每笔交易约十余条）
+            LogUtil.i(TAG, SdkLogFormat.responseFrame(traceId, responseJson))
             if (traceId.isNullOrBlank()) {
-                LogUtil.e(TAG, "Received data without traceId, ignoring: $responseJson")
+                LogUtil.e(TAG, "Received data without traceId; ignoring")
                 return
             }
 
@@ -88,16 +91,32 @@ class ResponseProcessor {
                 callbackManager.getCallbackByTraceId(traceId)
             }
 
+            if (callback == null) {
+                LogUtil.i(TAG, "${SdkLogFormat.tx(traceId)} | no callback for response (eventCode=$eventCode), dropped")
+            }
             if (isError) {
-                val errorCode = TaplinkJsonBridge.stringOrNull(node, "errorCode") ?: "UNKNOWN_ERROR"
-                val errorMsg = TaplinkJsonBridge.stringOrNull(node, "eventMsg") ?: "Unknown error"
-                LogUtil.d(TAG, "[TAPLINK-TX] TraceId=$traceId | ECR Error received: code=$errorCode, msg=$errorMsg")
-                callback?.onError(errorCode, errorMsg)
+                val payload = runCatching {
+                    TaplinkJsonBridge.parseBasicResponse(responseJson).bizData
+                        ?.let(TaplinkJsonBridge::parseObject)
+                }.getOrNull()
+                val errorCode = TaplinkJsonBridge.stringOrNull(node, "errorCode")
+                    ?: payload?.let { TaplinkJsonBridge.stringOrNull(it, "errorCode") }
+                    ?: payload?.let { TaplinkJsonBridge.stringOrNull(it, "code") }
+                    ?: "UNKNOWN_ERROR"
+                val errorMsg = TaplinkJsonBridge.stringOrNull(node, "eventMsg")
+                    ?: payload?.let { TaplinkJsonBridge.stringOrNull(it, "message") }
+                    ?: "Unknown error"
+                LogUtil.i(TAG, "${SdkLogFormat.tx(traceId)} | ECR error -> onFailure: code=$errorCode, message=$errorMsg")
+                if (callback is StructuredErrorCallback) {
+                    callback.onStructuredError(responseJson, errorCode, errorMsg)
+                } else {
+                    callback?.onError(errorCode, errorMsg)
+                }
             } else {
                 callback?.onResponse(responseJson)
             }
         } catch (e: Exception) {
-            LogUtil.e(TAG, "Failed to parse response as JSON: $responseJson, error=${e.message}")
+            LogUtil.e(TAG, "Failed to parse response as JSON: ${e.javaClass.simpleName}")
         }
     }
 
@@ -105,12 +124,22 @@ class ResponseProcessor {
      * Deserialize a full response JSON and dispatch to the payment callback.
      */
     fun handleResponse(result: String, callback: PaymentCallback, request: PaymentRequest) {
+        handleRequestResponse(result, callback, request, onDeviceInfoReceived)
+    }
+
+    internal fun handleRequestResponse(
+        result: String,
+        callback: PaymentCallback,
+        request: PaymentRequest,
+        deviceInfoReceiver: ((String, String) -> Unit)?
+    ) {
         try {
 
             // 先尝试识别是否为 Headless 中间事件（简化 JSON 格式，无 appSign/version）
             val headlessEvent = tryParseAsHeadlessIntermediateEvent(result)
             if (headlessEvent != null) {
-                LogUtil.d(TAG, "Headless intermediate event: eventCode=${headlessEvent.eventCode}")
+                val headlessTraceId = runCatching { TaplinkJsonBridge.stringOrNull(TaplinkJsonBridge.parseObject(result), "traceId") }.getOrNull()
+                LogUtil.i(TAG, SdkLogFormat.progress(headlessTraceId, headlessEvent) + " (headless)")
                 callback.onProgress(headlessEvent)
                 return
             }
@@ -130,26 +159,18 @@ class ResponseProcessor {
 
             when (val event = basicResponse.event) {
                 is PaymentEvent.Cancel -> {
-                    LogUtil.d(
-                        TAG,
-                        "[TAPLINK-TX] TraceId=${paymentResult.traceId} | Cancel: " +
-                                "code=${paymentResult.code}, status=${paymentResult.transactionStatus}"
-                    )
-                    notifyDeviceInfoIfPresent(paymentResult)
+                    LogUtil.i(TAG, SdkLogFormat.result("CANCEL", paymentResult))
+                    notifyDeviceInfoIfPresent(paymentResult, deviceInfoReceiver)
                     callback.onSuccess(paymentResult)
                 }
                 is PaymentEvent.Completed -> {
-                    LogUtil.d(
-                        TAG,
-                        "[TAPLINK-TX] TraceId=${paymentResult.traceId} | Completed: " +
-                                "code=${paymentResult.code}, status=${paymentResult.transactionStatus}"
-                    )
-                    notifyDeviceInfoIfPresent(paymentResult)
+                    LogUtil.i(TAG, SdkLogFormat.result("COMPLETED", paymentResult))
+                    notifyDeviceInfoIfPresent(paymentResult, deviceInfoReceiver)
                     callback.onSuccess(paymentResult)
                 }
                 else -> {
                     if (paymentResult.code != SUCCESS_CODE) {
-                        LogUtil.e(TAG, "Payment error during progress: code=${paymentResult.code}")
+                        LogUtil.e(TAG, SdkLogFormat.failure(paymentResult.traceId, paymentResult.code, paymentResult.message) + " (progress error)")
                         val errorCode = InnerErrorCode.fromCode(paymentResult.code, paymentResult.message)
                         callback.onFailure(
                             PaymentError.create(
@@ -163,16 +184,13 @@ class ResponseProcessor {
                             )
                         )
                     } else {
-                        LogUtil.d(
-                            TAG,
-                            "Payment in progress: eventCode=${event.eventCode}, progress=${event.progress}"
-                        )
+                        LogUtil.i(TAG, SdkLogFormat.progress(paymentResult.traceId ?: basicResponse.traceId, event))
                         callback.onProgress(event)
                     }
                 }
             }
         } catch (e: Exception) {
-            LogUtil.e(TAG, "Failed to parse response: action=${request.action}, error=${e.message}")
+            LogUtil.e(TAG, "Failed to parse response: action=${request.action}, error=${e.javaClass.simpleName}")
             val errorCode = InnerErrorCode.E302
             callback.onFailure(
                 PaymentError.create(
@@ -249,7 +267,7 @@ class ResponseProcessor {
                 }
             }
         } catch (e: Exception) {
-            LogUtil.e(TAG, "Failed to parse response: action=${request.action}, error=${e.message}")
+            LogUtil.e(TAG, "Failed to parse response: action=${request.action}, error=${e.javaClass.simpleName}")
             val errorCode = InnerErrorCode.E302
             callback.onFailure(
                 PaymentError.create(
@@ -420,7 +438,7 @@ class ResponseProcessor {
                 else -> false
             }
         } catch (e: Exception) {
-            LogUtil.e(TAG, "Failed to parse responseJson for shouldRemoveCallback: ${e.message}")
+            LogUtil.e(TAG, "Failed to parse responseJson for shouldRemoveCallback: ${e.javaClass.simpleName}")
             true
         }
     }
@@ -450,12 +468,12 @@ class ResponseProcessor {
      * notify the registered listener. This typically happens on the first transaction
      * response after INIT is performed by Tapro.
      */
-    private fun notifyDeviceInfoIfPresent(result: PaymentResult) {
+    private fun notifyDeviceInfoIfPresent(result: PaymentResult, receiver: ((String, String) -> Unit)?) {
         val taproVersion = result.taproVersion
         val deviceId = result.deviceId
         if (!taproVersion.isNullOrBlank() || !deviceId.isNullOrBlank()) {
             LogUtil.d(TAG, "Device info found in response: taproVersion=$taproVersion, deviceId=$deviceId")
-            onDeviceInfoReceived?.invoke(
+            receiver?.invoke(
                 deviceId ?: "unknown",
                 taproVersion ?: "unknown"
             )

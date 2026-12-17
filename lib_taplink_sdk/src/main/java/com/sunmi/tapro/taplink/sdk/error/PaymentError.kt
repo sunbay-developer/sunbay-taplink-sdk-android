@@ -1,6 +1,9 @@
+@file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+
 package com.sunmi.tapro.taplink.sdk.error
 
 import com.sunmi.tapro.taplink.communication.enums.ErrorCategory
+import com.sunmi.tapro.taplink.sdk.model.common.SafPendingSummary
 
 /**
  * Payment error class
@@ -10,7 +13,7 @@ import com.sunmi.tapro.taplink.communication.enums.ErrorCategory
  * @author Tapro Team
  * @since 2025-01-14
  */
-class PaymentError(
+class PaymentError @kotlin.internal.LowPriorityInOverloadResolution constructor(
     /** Error details */
     val detail: Detail,
     
@@ -24,8 +27,54 @@ class PaymentError(
     val transactionId: String? = null,
     
     /** Transaction request ID */
-    val transactionRequestId: String? = null
+    val transactionRequestId: String? = null,
+
+    /** True when error 317 blocked batch close because local SAF items remain. */
+    val safPendingBlocked: Boolean = false,
+
+    /** Pending summary returned with a SAF batch-close block. */
+    val safPendingSummary: SafPendingSummary? = null,
+
+    /** Client-generated upload-all operation identifier, when relevant. */
+    val operationId: String? = null,
+
+    /** Terminal upload task identifier, when known. */
+    val uploadTaskId: String? = null,
+
+    /** Original terminal selected for this operation, when known. */
+    val terminalSn: String? = null
 ) {
+    // Preserve the published Kotlin constructor as well as its JVM descriptor.
+    constructor(
+        detail: Detail,
+        traceId: String? = null,
+        referenceOrderId: String? = null,
+        transactionId: String? = null,
+        transactionRequestId: String? = null
+    ) : this(
+        detail, traceId, referenceOrderId, transactionId, transactionRequestId,
+        false, null, null, null, null
+    )
+
+    internal fun withRequestContext(
+        transactionRequestId: String?,
+        terminalSn: String?,
+        traceId: String? = null,
+        referenceOrderId: String? = null,
+        suggestion: String? = null
+    ): PaymentError = PaymentError(
+        detail = if (suggestion == null) detail else detail.copy(suggestion = suggestion),
+        traceId = traceId ?: this.traceId,
+        referenceOrderId = referenceOrderId ?: this.referenceOrderId,
+        transactionId = transactionId,
+        transactionRequestId = transactionRequestId ?: this.transactionRequestId,
+        safPendingBlocked = safPendingBlocked,
+        safPendingSummary = safPendingSummary,
+        operationId = operationId,
+        uploadTaskId = uploadTaskId,
+        terminalSn = terminalSn ?: this.terminalSn
+    )
+
     // Backward compatible convenience properties
     /** Error code (equivalent to detail.code) */
     val code: String get() = detail.code
@@ -74,6 +123,21 @@ class PaymentError(
     )
     
     companion object {
+        /** Retains the seven-argument factory used by published Java and Kotlin consumers. */
+        @JvmStatic
+        fun create(
+            code: String,
+            message: String,
+            suggestion: String = "",
+            traceId: String? = null,
+            referenceOrderId: String? = null,
+            transactionId: String? = null,
+            transactionRequestId: String? = null
+        ): PaymentError = create(
+            code, message, suggestion, traceId, referenceOrderId, transactionId, transactionRequestId,
+            false, null, null, null, null
+        )
+
         /**
          * Convenience factory: creates a [PaymentError] from an error code and message.
          *
@@ -88,6 +152,7 @@ class PaymentError(
          * @param transactionRequestId Transaction request ID (optional)
          */
         @JvmStatic
+        @kotlin.internal.LowPriorityInOverloadResolution
         fun create(
             code: String,
             message: String,
@@ -95,7 +160,12 @@ class PaymentError(
             traceId: String? = null,
             referenceOrderId: String? = null,
             transactionId: String? = null,
-            transactionRequestId: String? = null
+            transactionRequestId: String? = null,
+            safPendingBlocked: Boolean = false,
+            safPendingSummary: SafPendingSummary? = null,
+            operationId: String? = null,
+            uploadTaskId: String? = null,
+            terminalSn: String? = null
         ): PaymentError {
             val category = ErrorCategory.fromCode(code)
             val canRetry = Detail.canRetryWithSameId(code)
@@ -111,7 +181,12 @@ class PaymentError(
                 traceId = traceId,
                 referenceOrderId = referenceOrderId,
                 transactionId = transactionId,
-                transactionRequestId = transactionRequestId
+                transactionRequestId = transactionRequestId,
+                safPendingBlocked = safPendingBlocked,
+                safPendingSummary = safPendingSummary,
+                operationId = operationId,
+                uploadTaskId = uploadTaskId,
+                terminalSn = terminalSn
             )
         }
     }
@@ -157,6 +232,4 @@ class PaymentError(
         }
     }
 }
-
-
 
